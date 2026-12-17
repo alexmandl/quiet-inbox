@@ -1,0 +1,234 @@
+"""Configuration with safe defaults, loaded from a YAML file."""
+from __future__ import annotations
+
+import math
+
+import os
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+DEFAULT_CATEGORIES = [
+    "important",
+    "personal",
+    "finance",
+    "newsletter",
+    "promotion",
+    "notification",
+    "social",
+    "review",
+]
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class GmailSection:
+    query: str = "in:inbox newer_than:2d"
+    max_messages: int = 100
+    label_prefix: str = "quiet-inbox"
+
+
+@dataclass
+class TriageSection:
+    # Safe defaults: nothing leaves the inbox unless the user opts in.
+    auto_archive: bool = False
+    archive_min_confidence: float = 0.9
+    archive_categories: List[str] = field(default_factory=lambda: ["newsletter", "promotion", "social", "notification"])
+    # Model suggestions alone never archive: Gmail's own category must agree.
+    require_gmail_category_corroboration: bool = True
+    # Mail that fails SPF, DKIM or DMARC stays in the inbox, flagged.
+    keep_suspicious_in_inbox: bool = True
+    never_archive_senders: List[str] = field(default_factory=list)
+    never_archive_domains: List[str] = field(default_factory=list)
+    learned_min_corrections: int = 2
+    # Rules, learned senders and the model only archive mail with a trusted DMARC pass.
+    require_authentication_for_archive: bool = True
+    # Message bodies are kept locally for the viewer and cleared after this many days.
+    # Zero means bodies are never stored.
+    body_retention_days: int = 14
+
+
+@dataclass
+class LlmSection:
+    enabled: bool = True
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "llama3.2:3b"
+    timeout_seconds: float = 60.0
+    max_body_chars: int = 4000
+    categories: List[str] = field(default_factory=lambda: list(DEFAULT_CATEGORIES))
+    few_shot_examples: int = 8
+
+
+@dataclass
+class PhishingSection:
+    trusted_authserv_ids: List[str] = field(default_factory=lambda: ["mx.google.com"])
+    protected_domains: List[str] = field(default_factory=list)
+    threshold: int = 3
+
+
+@dataclass
+class DigestSection:
+    output_dir: str = "data/digests"
+    title: str = "Daily digest"
+    lookback_hours: int = 24
+    allow_remote_images: bool = False
+
+
+@dataclass
+class ServerSection:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    token_file: str = "secrets/server-token"
+
+
+@dataclass
+class SendSection:
+    enabled: bool = False
+    allowed_recipients: List[str] = field(default_factory=list)
+    max_per_run: int = 1
+
+
+@dataclass
+class PathsSection:
+    credentials: str = "secrets/credentials.json"
+    token: str = "secrets/token.json"
+    database: str = "data/quiet-inbox.sqlite3"
+    rules: str = "rules.yaml"
+
+
+SECTIONS = {
+    "gmail": GmailSection,
+    "triage": TriageSection,
+    "llm": LlmSection,
+    "phishing": PhishingSection,
+    "digest": DigestSection,
+    "server": ServerSection,
+    "send": SendSection,
+    "paths": PathsSection,
+}
+
+
+@dataclass
+class Config:
+    base_dir: Path = field(default_factory=Path.cwd)
+    gmail: GmailSection = field(default_factory=GmailSection)
+    triage: TriageSection = field(default_factory=TriageSection)
+    llm: LlmSection = field(default_factory=LlmSection)
+    phishing: PhishingSection = field(default_factory=PhishingSection)
+    digest: DigestSection = field(default_factory=DigestSection)
+    server: ServerSection = field(default_factory=ServerSection)
+    send: SendSection = field(default_factory=SendSection)
+    paths: PathsSection = field(default_factory=PathsSection)
+
+    def resolve(self, value: str) -> Path:
+        p = Path(os.path.expanduser(value))
+        return p if p.is_absolute() else (self.base_dir / p)
+
+
+def _check_type(section: str, name: str, default: Any, value: Any) -> Any:
+    where = "%s.%s" % (section, name)
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ConfigError("%s must be true or false" % where)
+        return value
+    if isinstance(default, int):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError("%s must be an integer" % where)
+        return value
+    if isinstance(default, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError("%s must be a number" % where)
+        return float(value)
+    if isinstance(default, list):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError("%s must be a list of strings" % where)
+        return list(value)
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            raise ConfigError("%s must be a string" % where)
+        return value
+    return value
+
+
+def _build(name: str, cls, data: Any):
+    if data is None:
+        return cls()
+    if not isinstance(data, dict):
+        raise ConfigError("section %r must be a mapping" % name)
+    instance = cls()
+    known = {f.name for f in fields(cls)}
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError("unknown keys in %r: %s" % (name, sorted(unknown)))
+    for key, value in data.items():
+        setattr(instance, key, _check_type(name, key, getattr(instance, key), value))
+    return instance
+
+
+def config_from_dict(data: Dict[str, Any], base_dir: Optional[Path] = None) -> Config:
+    data = data or {}
+    if not isinstance(data, dict):
+        raise ConfigError("config must be a mapping")
+    unknown = set(data) - set(SECTIONS)
+    if unknown:
+        raise ConfigError("unknown config sections: %s" % sorted(unknown))
+    cfg = Config(base_dir=base_dir or Path.cwd())
+    for name, cls in SECTIONS.items():
+        setattr(cfg, name, _build(name, cls, data.get(name)))
+    validate(cfg)
+    return cfg
+
+
+def validate(cfg: Config) -> None:
+    for label, value in (("triage.archive_min_confidence", cfg.triage.archive_min_confidence),
+                         ("triage.body_retention_days", cfg.triage.body_retention_days),
+                         ("llm.timeout_seconds", cfg.llm.timeout_seconds)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ConfigError("%s must be a finite number" % label)
+    for label, value, low in (("llm.few_shot_examples", cfg.llm.few_shot_examples, 0),
+                              ("triage.learned_min_corrections", cfg.triage.learned_min_corrections, 1),
+                              ("send.max_per_run", cfg.send.max_per_run, 1)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < low:
+            raise ConfigError("%s must be a whole number of at least %d" % (label, low))
+    if cfg.triage.body_retention_days < 0:
+        raise ConfigError("triage.body_retention_days must be zero or more")
+    cfg.llm.categories = [str(c).strip().lower() for c in cfg.llm.categories]
+    cfg.triage.archive_categories = [str(c).strip().lower() for c in cfg.triage.archive_categories]
+    for label, value in (("gmail.max_messages", cfg.gmail.max_messages),
+                         ("llm.timeout_seconds", cfg.llm.timeout_seconds),
+                         ("llm.max_body_chars", cfg.llm.max_body_chars),
+                         ("digest.lookback_hours", cfg.digest.lookback_hours),
+                         ("phishing.threshold", cfg.phishing.threshold)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ConfigError("%s must be a positive number" % label)
+    if not str(cfg.gmail.label_prefix or "").strip():
+        raise ConfigError("gmail.label_prefix must not be empty")
+    if not 0.0 <= cfg.triage.archive_min_confidence <= 1.0:
+        raise ConfigError("triage.archive_min_confidence must be between 0 and 1")
+    if "review" not in cfg.llm.categories:
+        raise ConfigError("llm.categories must include 'review'")
+    if not 1 <= cfg.server.port <= 65535:
+        raise ConfigError("server.port is out of range")
+    from .classifier import is_loopback_url
+    from .server import is_loopback_host
+
+    if not is_loopback_url(cfg.llm.base_url):
+        raise ConfigError("llm.base_url must point to localhost so email never leaves this machine")
+    if not is_loopback_host(cfg.server.host):
+        raise ConfigError("server.host must be a loopback address such as 127.0.0.1")
+
+
+def load_config(path) -> Config:
+    p = Path(path)
+    if not p.exists():
+        raise ConfigError("config file not found: %s (copy config.example.yaml)" % p.name)
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError("%s is not valid YAML: %s" % (p.name, str(exc).splitlines()[0])) from None
+    return config_from_dict(data, base_dir=p.resolve().parent)

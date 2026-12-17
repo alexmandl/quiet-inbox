@@ -1,0 +1,61 @@
+# Copy to config.yaml and adjust. Relative paths are resolved from this file.
+gmail:
+  query: "in:inbox newer_than:2d"
+  max_messages: 100
+  label_prefix: "quiet-inbox"
+
+triage:
+  # Safe defaults: nothing is archived until you opt in.
+  auto_archive: false
+  archive_min_confidence: 0.9
+  archive_categories: [newsletter, promotion, social, notification]
+  # The model alone never archives: Gmail's own category must agree.
+  require_gmail_category_corroboration: true
+  # Mail that fails SPF, DKIM or DMARC stays in the inbox with a warning.
+  keep_suspicious_in_inbox: true
+  never_archive_senders: []
+  never_archive_domains: [example.org]
+  learned_min_corrections: 2
+  # Archiving needs a DMARC pass reported by a trusted server.
+  require_authentication_for_archive: true
+  # Bodies are kept for the viewer and cleared after this many days (0 keeps none).
+  body_retention_days: 14
+
+llm:
+  enabled: true
+  base_url: "http://127.0.0.1:11434"   # must be localhost
+  model: "llama3.2:3b"
+  timeout_seconds: 60
+  max_body_chars: 4000
+  categories: [important, personal, finance, newsletter, promotion, notification, social, review]
+  few_shot_examples: 8
+
+phishing:
+  trusted_authserv_ids: [mx.google.com]
+  # Domains you care about; senders that imitate them get flagged.
+  protected_domains: [example.com]
+  threshold: 3
+
+digest:
+  output_dir: "data/digests"
+  title: "Daily digest"
+  lookback_hours: 24
+  allow_remote_images: false
+
+server:
+  host: "127.0.0.1"
+  port: 8765
+  token_file: "secrets/server-token"
+
+send:
+  # Emailing the digest is off by default. When enabled, only these
+  # recipients are allowed.
+  enabled: false
+  allowed_recipients: []
+  max_per_run: 1
+
+paths:
+  credentials: "secrets/credentials.json"
+  token: "secrets/token.json"
+  database: "data/quiet-inbox.sqlite3"
+  rules: "rules.yaml"

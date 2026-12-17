@@ -1,0 +1,142 @@
+"""One triage pass: fetch, check, classify, label, store."""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
+from . import feedback, phishing
+from .config import Config
+from .decision import authenticated, decide
+from .rules import RuleEngine
+from .net import HttpError
+from .store import Store
+from .unsubscribe import one_click_target
+
+log = logging.getLogger("quiet_inbox")
+
+
+@dataclass
+class TriageSummary:
+    fetched: int = 0
+    processed: int = 0
+    archived: int = 0
+    suspicious: int = 0
+    deferred: int = 0
+    skipped: int = 0
+    pruned: int = 0
+    by_category: Dict[str, int] = field(default_factory=dict)
+
+
+class _Skip(Exception):
+    """One message could not be handled; the run goes on with the next one."""
+
+
+def _fatal_http(exc: HttpError) -> bool:
+    status = getattr(exc, "status", 0) or 0
+    return status in (401, 403, 429) or status >= 500
+
+
+def triage(cfg: Config, gmail, store: Store, rules: RuleEngine, classifier=None, *, dry_run: bool = False,
+           clock=time.time) -> TriageSummary:
+    summary = TriageSummary()
+    ids = gmail.list_message_ids(cfg.gmail.query, cfg.gmail.max_messages)
+    summary.fetched = len(ids)
+    examples = feedback.few_shot_examples(store, cfg.llm.few_shot_examples)
+    keep_bodies = cfg.triage.body_retention_days > 0
+    state = {"llm_down": False}
+    for mid in ids:
+        if store.has_message(mid):
+            continue
+        try:
+            _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies, state, summary,
+                        dry_run, clock)
+        except HttpError as exc:
+            if _fatal_http(exc):
+                raise  # auth, quota and server errors stop the run
+            summary.skipped += 1
+            log.warning("skipped message %s: Gmail answered HTTP %s", mid, getattr(exc, "status", "?"))
+        except _Skip:
+            summary.skipped += 1
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, UnicodeError, RecursionError) as exc:
+            summary.skipped += 1  # one malformed message must not block the whole inbox
+            log.warning("skipped message %s: %s", mid, type(exc).__name__)
+    if not dry_run:
+        days = cfg.triage.body_retention_days
+        summary.pruned = store.prune_bodies(clock() - days * 86400.0)
+    return summary
+
+
+def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies, state, summary, dry_run, clock):
+    try:
+        msg = gmail.get_message(mid)
+    except HttpError as exc:
+        if getattr(exc, "status", None) == 404:
+            raise _Skip() from None  # deleted between listing and fetching
+        raise
+    verdict = phishing.assess(
+        msg,
+        trusted_authserv_ids=cfg.phishing.trusted_authserv_ids,
+        protected_domains=cfg.phishing.protected_domains,
+        threshold=cfg.phishing.threshold,
+    )
+    rule = learned = llm_result = None
+    held = verdict.suspicious and cfg.triage.keep_suspicious_in_inbox
+    if not held:  # suspected phishing is labeled right away, without rules, history or the model
+        rule = rules.match(msg)
+        if rule is None and len(msg.from_addresses) == 1:
+            learned = feedback.learned_category(store, msg.from_addr, cfg.triage.learned_min_corrections)
+        if rule is None and learned is None and classifier is not None and cfg.llm.enabled:
+            if state["llm_down"]:
+                summary.deferred += 1  # the model already failed in this run: do not wait on it again
+                return
+            llm_result = classifier.classify(msg, examples)
+            if getattr(llm_result, "transient", False):
+                state["llm_down"] = True
+                summary.deferred += 1  # model offline: leave untouched so a later run retries
+                return
+    d = decide(msg, cfg.triage, cfg.gmail.label_prefix, rule=rule, learned=learned, llm=llm_result,
+               verdict=verdict)
+    if not dry_run:
+        add = [gmail.ensure_label(d.label)]
+        remove = []
+        if d.archive:
+            remove.append("INBOX")
+        if d.mark_read:
+            remove.append("UNREAD")
+        try:
+            gmail.modify(mid, add=add, remove=remove)
+        except HttpError as exc:
+            if getattr(exc, "status", None) == 404:
+                raise _Skip() from None
+            raise
+    summary.processed += 1
+    summary.archived += int(d.archive and not dry_run)
+    summary.suspicious += int(verdict.suspicious)
+    summary.by_category[d.category] = summary.by_category.get(d.category, 0) + 1
+    if dry_run:
+        return  # a dry run changes nothing, not even the local store
+    store.save_message(
+        {
+            "id": mid,
+            "thread_id": msg.thread_id,
+            "received_at": msg.internal_date or clock(),
+            "from_addr": msg.from_addr,
+            "from_name": msg.from_name,
+            "subject": msg.subject,
+            "snippet": msg.snippet if keep_bodies else "",
+            "category": d.category,
+            "label": d.label,
+            "source": d.source,
+            "confidence": d.confidence,
+            "archived": int(d.archive),
+            "suspicious": int(verdict.suspicious),
+            "phishing_reasons": verdict.reasons,
+            "body_text": msg.body_text if keep_bodies else "",
+            "body_html": msg.body_html if keep_bodies else "",
+            # unsubscribe only for authenticated, non suspicious mail: a click confirms the address
+            "unsubscribe_url": (one_click_target(msg) or "")
+            if authenticated(verdict) and not verdict.suspicious else "",
+        }
+    )

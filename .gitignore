@@ -1,0 +1,43 @@
+# secrets and local state: never commit
+.env
+.env.*
+!.env.example
+secrets/
+credentials*.json
+client_secret*.json
+token*.json
+*.pem
+*.key
+server-token
+
+# your private configuration
+config.yaml
+rules.yaml
+
+# data, databases, logs, digests
+data/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+*.sqlite*
+*.log
+*.html.tmp
+
+# backups and editor files
+*.bak
+*.orig
+*.swp
+.DS_Store
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage

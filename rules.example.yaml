@@ -1,0 +1,38 @@
+# Copy to rules.yaml. Rules are checked top to bottom; the first match wins.
+# Conditions inside "match" must all be true; a list means "any of these".
+# Match keys: from, from_domain, to, subject_contains, subject_regex,
+#             body_contains, has_header, gmail_label
+# Action keys: category, label, archive, mark_read, priority (low|normal|high)
+# "archive: true" only takes effect when triage.auto_archive is true in config.yaml.
+rules:
+  - name: team-updates
+    match:
+      from_domain: [example.com]
+      subject_contains: ["weekly update", "status report"]
+    action:
+      category: important
+      priority: high
+
+  - name: receipts
+    match:
+      from: ["billing@example.net", "receipts@*.example.net"]
+    action:
+      category: finance
+      label: quiet-inbox/finance
+
+  - name: newsletters-with-unsubscribe
+    match:
+      has_header: [List-Unsubscribe]
+      gmail_label: [CATEGORY_PROMOTIONS]
+    action:
+      category: newsletter
+      archive: true
+
+  - name: build-alerts
+    match:
+      subject_regex: "^\\[ci\\] build (passed|fixed)"
+    action:
+      category: notification
+      archive: true
+      mark_read: true
+      priority: low
