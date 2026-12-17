@@ -1,3 +1,5 @@
+import time
+
 from quiet_inbox.phishing import assess, is_lookalike, parse_authentication_results
 
 from factories import make_msg
@@ -53,3 +55,13 @@ def test_display_name_spoof_and_reply_to():
 def test_punycode_flag():
     v = assess(make_msg(sender="a@xn--exmple-cua.example", extra_headers={"Authentication-Results": GOOD}))
     assert any("punycode" in r for r in v.reasons)
+
+def test_display_name_length_is_bounded():
+    huge = "a" * 100000
+    t0 = time.monotonic()
+    v = assess(make_msg(sender=f'"{huge}" <alice@example.com>', extra_headers={"Authentication-Results": GOOD}))
+    assert time.monotonic() - t0 < 1.0
+    assert "display name shows a different email domain" not in v.reasons
+
+    v2 = assess(make_msg(sender='"ceo@example.org" <alice@example.com>', extra_headers={"Authentication-Results": GOOD}))
+    assert "display name shows a different email domain" in v2.reasons

@@ -9,7 +9,7 @@ Most email triage tools ask for full inbox access on a third party server. I wan
 
 1. `quiet-inbox triage` reads new messages through the Gmail API.
 2. Phishing checks read the SPF, DKIM and DMARC results stamped by Gmail and look for lookalike sender domains.
-3. Your rules in `rules.yaml` run first. The first match decides the category and the label. A rule can also archive, but only once you turn on `auto_archive`.
+3. Your rules in `rules.yaml` run first. The first match decides the category and the label. `auto_archive` controls automatic archiving; a rule with `mark_read` can still mark messages as read while `auto_archive` is off, subject to the trusted DMARC pass and `never_archive` guards.
 4. Senders you corrected repeatedly are classified from that history.
 5. Everything else goes to a model served by Ollama on `127.0.0.1`, with the email wrapped as untrusted data.
 6. quiet-inbox applies a Gmail label such as `quiet-inbox/newsletter`. Nothing is archived unless you turn on `auto_archive`.

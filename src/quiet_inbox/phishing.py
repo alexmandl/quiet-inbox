@@ -15,6 +15,7 @@ _CLAUSE = re.compile(r"^\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)(?:\s|$)", re.IGNORECA
 # Two letter country code TLDs that use a second level such as com.br or co.uk.
 _SECOND_LEVELS = frozenset({"com", "net", "org", "gov", "edu", "co", "ac", "or", "ne", "go", "mil", "nom", "ltd", "plc", "gob"})
 _EMAIL_IN_NAME = re.compile(r"[\w.+-]+@([\w-]+(?:\.[\w-]+)+)")
+_MAX_DISPLAY_NAME = 256
 _HOMOGLYPHS = (("rn", "m"), ("vv", "w"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("3", "e"))
 
 
@@ -247,7 +248,7 @@ def assess(
     names = msg.from_names
     joined = " ".join(names).lower()
     for name in names:
-        embedded = _EMAIL_IN_NAME.search(name)
+        embedded = _EMAIL_IN_NAME.search(name[:_MAX_DISPLAY_NAME])
         if embedded and not all(_related(embedded.group(1).lower(), d) for d in from_domains):
             verdict.add(2, "display name shows a different email domain")
             break

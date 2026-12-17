@@ -55,7 +55,7 @@ def decide(
     verdict: Optional[Verdict] = None,
 ) -> Decision:
     if rule is not None:
-        # auto_archive is the master switch, also for rules
+        # auto_archive gates archiving (also for rules); mark_read on a rule is still checked by the shared guards below
         d = Decision(rule.action.category, rule.action.label or "", "rule:" + rule.rule_name, 1.0,
                      triage.auto_archive and rule.action.archive, rule.action.mark_read)
         if rule.action.archive and not triage.auto_archive:

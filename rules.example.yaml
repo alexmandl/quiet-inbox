@@ -4,6 +4,7 @@
 #             body_contains, has_header, gmail_label
 # Action keys: category, label, archive, mark_read, priority (low|normal|high)
 # "archive: true" only takes effect when triage.auto_archive is true in config.yaml.
+# "mark_read: true" still applies when auto_archive is false (trusted DMARC and never_archive guards still apply).
 rules:
   - name: team-updates
     match:
