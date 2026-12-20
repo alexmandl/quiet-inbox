@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/alexmandl/quiet-inbox/discussions/categories/q-a
+    about: Ask a question or get help with setup in the Q&A discussions.
+  - name: Ideas and suggestions
+    url: https://github.com/alexmandl/quiet-inbox/discussions/categories/ideas
+    about: Share an idea or discuss a suggestion with others.
+  - name: Security vulnerability
+    url: https://github.com/alexmandl/quiet-inbox/security/advisories/new
+    about: Report a security issue privately. Please do not open a public issue.

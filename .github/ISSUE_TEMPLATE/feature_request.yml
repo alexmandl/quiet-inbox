@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest an improvement or a new feature for quiet-inbox.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. If you want to talk it through first, feel free to start a thread in the Ideas category in Discussions.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Is your request related to a problem?
+      description: Describe the problem you run into. For example, "It is hard to ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe what you would like quiet-inbox to do.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Describe other solutions or workarounds you tried, such as a rule in rules.yaml.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context
+      description: Add anything else that helps. Please do not include email addresses, message content, tokens or other personal data.
+    validations:
+      required: false
