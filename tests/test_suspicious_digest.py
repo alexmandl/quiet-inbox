@@ -45,7 +45,7 @@ def test_details_can_be_switched_off():
     assert "Possible phishing" in html
     # identical to the digest before suspect details existed: no attention line, anchor or extra style
     assert 'class="attention"' not in html and "attention" not in html and 'id="suspicious"' not in html
-    assert "<h2>Suspicious (1)</h2>" in html
+    assert "<h2>Suspected phishing (1)</h2>" in html
 
 
 def test_attention_line_claims_the_inbox_only_when_suspects_were_not_archived():
@@ -119,8 +119,8 @@ def test_digest_config_keys():
         config_from_dict({"digest": {"suspicious_details": "yes"}})
 
 
-def test_digest_is_identical_to_the_pre_port_output_with_the_options_off(monkeypatch):
-    """Snapshot made with the digest code from before the suspicious details and time zone options."""
+def test_short_digest_matches_the_pre_port_output_except_the_heading(monkeypatch):
+    """Snapshot from before the suspicious details and time zone options, updated for the Suspected phishing heading."""
     import time
     from pathlib import Path
     monkeypatch.setenv("TZ", "UTC")

@@ -16,7 +16,7 @@ Most email triage tools ask for full inbox access on a third party server. I wan
 7. `quiet-inbox learn` notices when you swap one of its labels for another in Gmail and learns from it.
 8. `quiet-inbox digest` writes a daily HTML summary, and `quiet-inbox serve` opens a local viewer for it.
 
-The digest puts suspected phishing first. An attention line counts those messages, and each one is listed with the sender name and address, the date, the reasons the checks gave and an Open in Gmail link. This is the default (`digest.suspicious_details: true`), also with `spam.enabled: false`. Set `digest.suspicious_details: false` for the short form, which with an empty `digest.timezone` is the same digest as before these options existed. Set `digest.timezone` (for example `Europe/Berlin`) to choose the time zone of the dates.
+The digest puts suspected phishing first. An attention line counts those messages, and each one is listed with the sender name and address, the date, the reasons the checks gave and an Open in Gmail link. This is the default (`digest.suspicious_details: true`), also with `spam.enabled: false`. Set `digest.suspicious_details: false` for the short form, which with an empty `digest.timezone` is the same digest as before these options existed, apart from the "Suspected phishing" heading. Set `digest.timezone` (for example `Europe/Berlin`) to choose the time zone of the dates.
 
 #### Spam button (optional)
 

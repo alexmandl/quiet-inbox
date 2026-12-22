@@ -115,7 +115,7 @@ def render_digest(
         except (ImportError, ValueError, OverflowError, OSError, KeyError):
             pass
     n_susp = len(groups.get("suspicious", []))
-    attention = bool(n_susp and suspicious_details)  # with details off the page is exactly as before
+    attention = bool(n_susp and suspicious_details)  # with details off the page is as before apart from the heading
     parts = [
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<meta http-equiv=\"Content-Security-Policy\" content=\"%s\">" % _e(DIGEST_CSP),
@@ -134,7 +134,7 @@ def render_digest(
         if not group:
             continue
         parts.append("<h2%s>%s (%d)</h2>" % (' id="suspicious"' if category == "suspicious" and suspicious_details else "",
-                                             "Suspected phishing" if category == "suspicious" and suspicious_details
+                                             "Suspected phishing" if category == "suspicious"
                                              else _e(category.capitalize()), len(group)))
         for it in group:
             link = gmail_link(it.message_id)

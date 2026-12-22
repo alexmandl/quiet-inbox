@@ -43,7 +43,7 @@ digest:
   allow_remote_images: false
   # Default true: the digest gets an attention line and, for each suspected phishing message, the sender
   # address, date, reasons and an Open in Gmail link. Set false for the short form (with an empty timezone
-  # the digest is then the same as before this option existed).
+  # the digest is then the same as before this option existed, apart from the Suspected phishing heading).
   suspicious_details: true
   # IANA name such as "Europe/Berlin" for the dates in the digest. Empty means this machine's local time.
   timezone: ""
