@@ -16,7 +16,7 @@ def test_digest_escapes_and_groups(tmp_path):
     html = render_digest(items, title="Daily digest", category_order=["personal", "promotion"],
                          viewer_base="http://127.0.0.1:8765")
     assert "<script>" not in html and "&lt;script&gt;" in html
-    assert html.index("Suspicious") < html.index("Personal")
+    assert html.index("Suspected phishing") < html.index("Personal")
     assert "https://mail.google.com/mail/u/0/#all/m1" in html
     assert "#all/bad id!" not in html
     assert "img-src &#x27;none&#x27;" in html and "<img" not in html

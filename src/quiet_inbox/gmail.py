@@ -1,7 +1,8 @@
 """Minimal Gmail API client with an endpoint allowlist and send guardrails.
 
 Only the handful of endpoints quiet-inbox needs can be called. There is no
-code path that deletes or trashes mail.
+code path that deletes or trashes mail. Mail moves to Spam only through
+move_to_spam, which stays blocked until spam.enabled is set in the config.
 """
 from __future__ import annotations
 
@@ -44,6 +45,10 @@ class EndpointNotAllowed(Exception):
 
 
 class SendBlocked(Exception):
+    pass
+
+
+class SpamBlocked(Exception):
     pass
 
 
@@ -92,6 +97,21 @@ class SendPolicy:
         return addr
 
 
+@dataclass
+class SpamPolicy:
+    """Moving mail to Spam is off unless explicitly enabled. Even then only GmailClient.move_to_spam can do it,
+    and it may only remove INBOX and one label under label_prefix."""
+
+    enabled: bool = False
+    label_prefix: str = ""
+
+    def check(self, quiet_label: str) -> None:
+        if not self.enabled:
+            raise SpamBlocked("moving mail to Spam is disabled in config (spam.enabled)")
+        if quiet_label and not (self.label_prefix and quiet_label.startswith(self.label_prefix + "/")):
+            raise SpamBlocked("only a quiet-inbox label can be removed together with the move to Spam")
+
+
 def _check_id(message_id: str) -> str:
     if not re.fullmatch(_ID, message_id or ""):
         raise EndpointNotAllowed("invalid message id")
@@ -106,10 +126,12 @@ class GmailClient:
         transport: Optional[Transport] = None,
         send_policy: Optional[SendPolicy] = None,
         timeout: float = 30.0,
+        spam_policy: Optional[SpamPolicy] = None,
     ):
         self._token = token_provider
         self._transport = transport
         self._send_policy = send_policy or SendPolicy()
+        self._spam_policy = spam_policy or SpamPolicy()
         self._timeout = timeout
         self._label_cache: Optional[Dict[str, str]] = None
         self._lock = threading.RLock()
@@ -187,7 +209,7 @@ class GmailClient:
     # write (labels only)
     def modify(self, message_id: str, add: Sequence[str] = (), remove: Sequence[str] = ()) -> Dict:
         if FORBIDDEN_ADD_LABELS.intersection(l.upper() for l in add):
-            raise ValueError("quiet-inbox never moves mail to trash or spam")
+            raise ValueError("quiet-inbox never moves mail to trash or spam here (see move_to_spam)")
         return self._call(
             "POST",
             USER_PATH + "/messages/" + _check_id(message_id) + "/modify",
@@ -199,6 +221,25 @@ class GmailClient:
 
     def mark_read(self, message_id: str) -> Dict:
         return self.modify(message_id, remove=["UNREAD"])
+
+    def move_to_spam(self, message_id: str, quiet_label: str = "") -> Dict:
+        """The only way to add SPAM. Needs spam.enabled; adds SPAM, removes INBOX and, if given, one quiet-inbox label."""
+        self._spam_policy.check(quiet_label)
+        remove = ["INBOX"]
+        label_id = None
+        if quiet_label:
+            label_id = self.labels().get(quiet_label)
+            if not label_id:  # the label may have been created after the cache was filled
+                with self._lock:
+                    self._label_cache = None
+                label_id = self.labels().get(quiet_label)
+        if label_id:
+            remove.append(label_id)
+        return self._call(
+            "POST",
+            USER_PATH + "/messages/" + _check_id(message_id) + "/modify",
+            body={"addLabelIds": ["SPAM"], "removeLabelIds": remove},
+        )
 
     def send_html(self, to: str, subject: str, html: str) -> Dict:
         with self._lock:

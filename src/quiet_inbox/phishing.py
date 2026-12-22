@@ -33,14 +33,17 @@ class Verdict:
     reasons: List[str] = field(default_factory=list)
     threshold: int = 3
     auth: AuthResults = field(default_factory=AuthResults)
+    # True when any signal is more than a weak hint (failed authentication, impersonation, odd headers).
+    strong: bool = False
 
     @property
     def suspicious(self) -> bool:
         return self.score >= self.threshold
 
-    def add(self, points: int, reason: str) -> None:
+    def add(self, points: int, reason: str, strong: bool = True) -> None:
         self.score += points
         self.reasons.append(reason)
+        self.strong = self.strong or strong
 
 
 def strip_quotes_and_comments(value: str) -> str:
@@ -225,14 +228,14 @@ def assess(
     auth = parse_authentication_results(msg.header_all("authentication-results"), trusted_authserv_ids)
     verdict.auth = auth
     if not auth.trusted:
-        verdict.add(1, "no Authentication-Results from a trusted server")
+        verdict.add(1, "no Authentication-Results from a trusted server", strong=False)
     else:
         if auth.dmarc == "fail":
             verdict.add(3, "DMARC failed")
         if auth.spf == "fail":
             verdict.add(3, "SPF failed")
         elif auth.spf == "softfail":
-            verdict.add(1, "SPF softfail")
+            verdict.add(1, "SPF softfail", strong=False)
         if auth.dkim == "fail":
             verdict.add(3, "DKIM failed")
     domain = msg.from_domain
@@ -266,7 +269,7 @@ def assess(
         brand = _registrable(p).split(".")[0]
         if (not brand_added and brand and len(brand) >= 4 and brand in joined
                 and not all(_related(d, p) for d in from_domains)):
-            verdict.add(2, "display name mentions a protected brand from another domain")
+            verdict.add(2, "display name mentions a protected brand from another domain", strong=False)
             brand_added = True
         # a protected domain must carry a DMARC pass, whether or not a trusted server reported it
         if (not protected_added and auth.dmarc not in ("pass", "fail")
@@ -277,6 +280,6 @@ def assess(
         verdict.add(2, "sender domain mixes Latin and other scripts")
     for reply in msg.reply_to_domains:
         if from_domains and not all(_related(reply, d) for d in from_domains):
-            verdict.add(1, "Reply-To points to a different domain")
+            verdict.add(1, "Reply-To points to a different domain", strong=False)
             break
     return verdict

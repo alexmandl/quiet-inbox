@@ -6,6 +6,7 @@ from typing import Callable, Dict, Iterable
 
 from .digest import gmail_link
 from .sanitize import sanitize_html, text_to_html
+from .spam import SPAM_CATEGORY
 
 CsrfFactory = Callable[[str, str], str]
 
@@ -59,7 +60,9 @@ def render_index(records: Iterable[Dict]) -> str:
     return _layout("quiet-inbox", "<h1>Recent messages</h1><ul>%s</ul>" % "".join(rows))
 
 
-def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images: bool = False) -> str:
+def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images: bool = False,
+                        spam_confirm: str = "") -> str:
+    """spam_confirm is the confirmation text of the "Yes, it's spam" button; empty hides the button."""
     mid = record["id"]
     if record.get("body_html"):
         body = sanitize_html(record["body_html"], allow_remote_images=allow_remote_images)
@@ -72,6 +75,11 @@ def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images:
     actions = [_form("archive", mid, "Archive", csrf), _form("mark-read", mid, "Mark read", csrf)]
     if record.get("unsubscribe_url") and not record.get("suspicious"):
         actions.append(_form("unsubscribe", mid, "Unsubscribe", csrf, "Send a one click unsubscribe request?"))
+    if record.get("category") == SPAM_CATEGORY:
+        warn += "<p class=\"meta\">This message was moved to Spam in Gmail.</p>"
+        actions = []
+    elif spam_confirm and record.get("suspicious"):
+        actions.append(_form("spam", mid, "Yes, it's spam", csrf, spam_confirm))
     link = gmail_link(mid)
     gmail = "<a data-gmail-url=\"%s\">Open in Gmail</a>" % _e(link) if link else ""
     content = (

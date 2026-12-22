@@ -12,13 +12,13 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from . import __version__, feedback, oauth
+from . import __version__, feedback, oauth, spam
 from .classifier import Classifier, OllamaClient
 from .config import Config, ConfigError, load_config
 from .digest import item_from_record, render_digest, write_digest
 from .files import tighten_permissions, write_private_text
 from . import net
-from .gmail import EndpointNotAllowed, GmailClient, SendBlocked, SendPolicy
+from .gmail import EndpointNotAllowed, GmailClient, SendBlocked, SendPolicy, SpamBlocked, SpamPolicy
 from .pipeline import triage
 from .rules import RuleEngine, RuleError
 from .store import Store
@@ -30,7 +30,8 @@ def _gmail(cfg: Config) -> GmailClient:
     tokens = oauth.TokenManager(client, cfg.resolve(cfg.paths.token))
     policy = SendPolicy(enabled=cfg.send.enabled, allowed_recipients=list(cfg.send.allowed_recipients),
                         max_per_run=cfg.send.max_per_run)
-    return GmailClient(tokens.access_token, send_policy=policy)
+    spam_policy = SpamPolicy(enabled=cfg.spam.enabled, label_prefix=cfg.gmail.label_prefix)
+    return GmailClient(tokens.access_token, send_policy=policy, spam_policy=spam_policy)
 
 
 def _viewer_url(cfg: Config) -> str:
@@ -58,9 +59,10 @@ def _server_token(cfg: Config) -> str:
 
 
 class GmailActions:
-    def __init__(self, gmail: GmailClient, store: Store):
+    def __init__(self, gmail: GmailClient, store: Store, cfg: Optional[Config] = None):
         self.gmail = gmail
         self.store = store
+        self.cfg = cfg
 
     def archive(self, message_id: str) -> str:
         self.gmail.archive(message_id)
@@ -70,6 +72,11 @@ class GmailActions:
     def mark_read(self, message_id: str) -> str:
         self.gmail.mark_read(message_id)
         return "marked read"
+
+    def mark_spam(self, message_id: str) -> str:
+        if self.cfg is None:
+            raise spam.SpamRefused("the spam button needs the loaded config")
+        return spam.mark_spam(self.gmail, self.store, self.cfg, message_id)
 
     def unsubscribe(self, message_id: str) -> str:
         record = self.store.get_message(message_id) or {}
@@ -85,9 +92,9 @@ class GmailActions:
 
 def cmd_check(cfg: Config, args) -> int:
     rules = RuleEngine.from_file(cfg.resolve(cfg.paths.rules))
-    print("config ok: %d rules, auto_archive=%s, llm=%s (%s), send=%s, remote images=%s"
+    print("config ok: %d rules, auto_archive=%s, llm=%s (%s), send=%s, remote images=%s, spam button=%s"
           % (len(rules.rules), cfg.triage.auto_archive, cfg.llm.enabled, cfg.llm.model, cfg.send.enabled,
-             cfg.digest.allow_remote_images))
+             cfg.digest.allow_remote_images, cfg.spam.enabled))
     return 0
 
 
@@ -110,8 +117,8 @@ def cmd_triage(cfg: Config, args) -> int:
         s = triage(cfg, _gmail(cfg), store, rules, classifier, dry_run=args.dry_run)
     finally:
         store.close()
-    print("fetched=%d processed=%d archived=%d suspicious=%d deferred=%d skipped=%d pruned=%d %s"
-          % (s.fetched, s.processed, s.archived, s.suspicious, s.deferred, s.skipped, s.pruned,
+    print("fetched=%d processed=%d archived=%d suspicious=%d spam=%d deferred=%d skipped=%d pruned=%d %s"
+          % (s.fetched, s.processed, s.archived, s.suspicious, s.spam, s.deferred, s.skipped, s.pruned,
              dict(sorted(s.by_category.items()))))
     return 0
 
@@ -135,7 +142,9 @@ def cmd_digest(cfg: Config, args) -> int:
     finally:
         store.close()
     viewer = _viewer_url(cfg)
-    markup = render_digest(items, title=cfg.digest.title, category_order=cfg.llm.categories, viewer_base=viewer)
+    items = [i for i in items if i.category != spam.SPAM_CATEGORY]
+    markup = render_digest(items, title=cfg.digest.title, category_order=cfg.llm.categories, viewer_base=viewer,
+                           suspicious_details=cfg.digest.suspicious_details, timezone=cfg.digest.timezone)
     out = cfg.resolve(cfg.digest.output_dir) / ("digest-%s.html" % time.strftime("%Y-%m-%d-%H%M"))
     write_digest(out, markup)
     print("digest written: %s (%d messages)" % (out.name, len(items)))
@@ -153,8 +162,9 @@ def cmd_serve(cfg: Config, args) -> int:
 
     token = _server_token(cfg)
     store = _store(cfg)
-    opts = ServerOptions(cfg.server.host, cfg.server.port, token, cfg.digest.allow_remote_images)
-    server = make_server(opts, store, GmailActions(_gmail(cfg), store))
+    opts = ServerOptions(cfg.server.host, cfg.server.port, token, cfg.digest.allow_remote_images,
+                         allow_spam=cfg.spam.enabled, spam_learning=cfg.spam.learn_senders)
+    server = make_server(opts, store, GmailActions(_gmail(cfg), store, cfg))
     print("viewer on %s (sign in with the token in %s)" % (_viewer_url(cfg), cfg.server.token_file))
     try:
         server.serve_forever()
@@ -162,6 +172,19 @@ def cmd_serve(cfg: Config, args) -> int:
         pass
     finally:
         server.server_close()
+        store.close()
+    return 0
+
+
+def cmd_spam_senders(cfg: Config, args) -> int:
+    store = _store(cfg)
+    try:
+        if args.forget:
+            print("forgotten" if store.remove_spam_sender(args.forget) else "not in the list")
+        else:
+            for row in store.spam_senders():
+                print(row["from_addr"])
+    finally:
         store.close()
     return 0
 
@@ -180,11 +203,13 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("digest", help="write the HTML digest")
     d.add_argument("--send", action="store_true", help="also email it (needs send.enabled)")
     sub.add_parser("serve", help="run the local viewer on 127.0.0.1")
+    s = sub.add_parser("spam-senders", help="list senders confirmed as spam, or forget one")
+    s.add_argument("--forget", metavar="ADDRESS", help="stop sending this sender straight to Spam")
     return p
 
 
 COMMANDS = {"check": cmd_check, "auth": cmd_auth, "triage": cmd_triage, "learn": cmd_learn,
-            "digest": cmd_digest, "serve": cmd_serve}
+            "digest": cmd_digest, "serve": cmd_serve, "spam-senders": cmd_spam_senders}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -193,7 +218,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         cfg = load_config(args.config)
         return COMMANDS[args.command](cfg, args)
-    except (ConfigError, RuleError, oauth.OAuthError, SendBlocked, EndpointNotAllowed, ValueError) as exc:
+    except (ConfigError, RuleError, oauth.OAuthError, SendBlocked, SpamBlocked, EndpointNotAllowed,
+            ValueError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
     except sqlite3.Error as exc:

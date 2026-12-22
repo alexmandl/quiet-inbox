@@ -77,6 +77,30 @@ class DigestSection:
     title: str = "Daily digest"
     lookback_hours: int = 24
     allow_remote_images: bool = False
+    # List sender address, date, reasons and a Gmail link for each suspected phishing message.
+    suspicious_details: bool = True
+    # IANA name such as "Europe/Berlin" for dates in the digest. Empty means this machine's local time.
+    timezone: str = ""
+
+
+# Webmail providers and shared sending platforms: one address or domain there serves many unrelated
+# senders, so a confirmed spam sender on one of them is never remembered.
+DEFAULT_NEVER_LEARN_DOMAINS = [
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
+    "me.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "mail.com", "yandex.com",
+    "google.com", "substack.com", "mailchimp.com", "mcsv.net", "sendgrid.net", "amazonses.com",
+    "constantcontact.com", "hubspotemail.net", "mailgun.org", "docusign.net", "dropbox.com",
+]
+
+
+@dataclass
+class SpamSection:
+    # Off by default: quiet-inbox never moves mail to Spam unless you opt in.
+    enabled: bool = False
+    # After you confirm a sender as spam, later suspected phishing from it can go straight to Spam,
+    # but only with a trusted DMARC pass and no strong phishing signal.
+    learn_senders: bool = False
+    never_learn_domains: List[str] = field(default_factory=lambda: list(DEFAULT_NEVER_LEARN_DOMAINS))
 
 
 @dataclass
@@ -107,6 +131,7 @@ SECTIONS = {
     "llm": LlmSection,
     "phishing": PhishingSection,
     "digest": DigestSection,
+    "spam": SpamSection,
     "server": ServerSection,
     "send": SendSection,
     "paths": PathsSection,
@@ -121,6 +146,7 @@ class Config:
     llm: LlmSection = field(default_factory=LlmSection)
     phishing: PhishingSection = field(default_factory=PhishingSection)
     digest: DigestSection = field(default_factory=DigestSection)
+    spam: SpamSection = field(default_factory=SpamSection)
     server: ServerSection = field(default_factory=ServerSection)
     send: SendSection = field(default_factory=SendSection)
     paths: PathsSection = field(default_factory=PathsSection)
@@ -206,6 +232,14 @@ def validate(cfg: Config) -> None:
                          ("phishing.threshold", cfg.phishing.threshold)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             raise ConfigError("%s must be a positive number" % label)
+    cfg.spam.never_learn_domains = [str(d).strip().lower().strip(".") for d in cfg.spam.never_learn_domains
+                                    if str(d).strip().strip(".")]
+    if cfg.digest.timezone.strip():
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(cfg.digest.timezone.strip())
+        except Exception:
+            raise ConfigError("digest.timezone must be an IANA time zone name such as Europe/Berlin") from None
     if not str(cfg.gmail.label_prefix or "").strip():
         raise ConfigError("gmail.label_prefix must not be empty")
     if not 0.0 <= cfg.triage.archive_min_confidence <= 1.0:

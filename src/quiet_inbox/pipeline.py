@@ -6,9 +6,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional
 
-from . import feedback, phishing
+from . import feedback, phishing, spam
 from .config import Config
 from .decision import authenticated, decide
+from .gmail import SpamBlocked
 from .rules import RuleEngine
 from .net import HttpError
 from .store import Store
@@ -23,6 +24,7 @@ class TriageSummary:
     processed: int = 0
     archived: int = 0
     suspicious: int = 0
+    spam: int = 0
     deferred: int = 0
     skipped: int = 0
     pruned: int = 0
@@ -68,6 +70,33 @@ def triage(cfg: Config, gmail, store: Store, rules: RuleEngine, classifier=None,
     return summary
 
 
+def _auto_spam(mid, msg, verdict, gmail, store, summary, dry_run, clock) -> bool:
+    """A sender you confirmed as spam: weakly suspicious mail from it goes straight to Spam.
+    Returns False when the move is blocked, so the message is handled like any other suspected phishing."""
+    if not dry_run:
+        try:
+            gmail.move_to_spam(mid)
+        except SpamBlocked:
+            return False
+        except HttpError as exc:
+            if getattr(exc, "status", None) == 404:
+                raise _Skip() from None
+            raise
+    summary.processed += 1
+    summary.suspicious += 1
+    summary.spam += 1
+    summary.archived += int(not dry_run)
+    summary.by_category[spam.SPAM_CATEGORY] = summary.by_category.get(spam.SPAM_CATEGORY, 0) + 1
+    if not dry_run:  # no body or snippet is kept for mail the user already called spam
+        store.save_message({
+            "id": mid, "thread_id": msg.thread_id, "received_at": msg.internal_date or clock(),
+            "from_addr": msg.from_addr, "from_name": msg.from_name, "subject": msg.subject,
+            "category": spam.SPAM_CATEGORY, "label": "", "source": "learned-spam", "confidence": 1.0,
+            "archived": 1, "suspicious": 1, "phishing_reasons": verdict.reasons, "auth_ok": 1,
+        })
+    return True
+
+
 def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies, state, summary, dry_run, clock):
     try:
         msg = gmail.get_message(mid)
@@ -81,10 +110,16 @@ def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies
         protected_domains=cfg.phishing.protected_domains,
         threshold=cfg.phishing.threshold,
     )
-    rule = learned = llm_result = None
+    rule = rules.match(msg)
+    # a user rule always wins over auto spam: the normal rule path decides
+    if rule is None and spam.should_auto_spam(cfg, store, msg, verdict) and _auto_spam(
+            mid, msg, verdict, gmail, store, summary, dry_run, clock):
+        return
+    learned = llm_result = None
     held = verdict.suspicious and cfg.triage.keep_suspicious_in_inbox
-    if not held:  # suspected phishing is labeled right away, without rules, history or the model
-        rule = rules.match(msg)
+    if held:  # suspected phishing is labeled right away, without rules, history or the model
+        rule = None
+    else:
         if rule is None and len(msg.from_addresses) == 1:
             learned = feedback.learned_category(store, msg.from_addr, cfg.triage.learned_min_corrections)
         if rule is None and learned is None and classifier is not None and cfg.llm.enabled:
@@ -133,6 +168,8 @@ def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies
             "archived": int(d.archive),
             "suspicious": int(verdict.suspicious),
             "phishing_reasons": verdict.reasons,
+            "auth_ok": int(authenticated(verdict) and len(msg.from_addresses) == 1
+                           and len(msg.header_all("from")) == 1),
             "body_text": msg.body_text if keep_bodies else "",
             "body_html": msg.body_html if keep_bodies else "",
             # unsubscribe only for authenticated, non suspicious mail: a click confirms the address

@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS messages (
     body_text TEXT NOT NULL DEFAULT '',
     body_html TEXT NOT NULL DEFAULT '',
     unsubscribe_url TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL DEFAULT 0
+    created_at REAL NOT NULL DEFAULT 0,
+    auth_ok INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 CREATE TABLE IF NOT EXISTS corrections (
@@ -43,6 +44,11 @@ CREATE TABLE IF NOT EXISTS corrections (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_corrections_sender ON corrections(sender);
+CREATE TABLE IF NOT EXISTS spam_senders (
+    from_addr TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -52,7 +58,7 @@ CREATE TABLE IF NOT EXISTS kv (
 MESSAGE_COLUMNS = (
     "id", "thread_id", "received_at", "from_addr", "from_name", "subject", "snippet", "category",
     "label", "source", "confidence", "archived", "suspicious", "phishing_reasons", "body_text",
-    "body_html", "unsubscribe_url", "created_at",
+    "body_html", "unsubscribe_url", "created_at", "auth_ok",
 )
 
 
@@ -74,7 +80,15 @@ class Store:
         with self._lock:
             self.conn.execute("PRAGMA secure_delete = ON")  # cleared text is overwritten on disk
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created by older versions."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)")}
+        if "auth_ok" not in cols:
+            # 1 = trusted DMARC pass and a single From header; old rows stay 0 (unconfirmed)
+            self.conn.execute("ALTER TABLE messages ADD COLUMN auth_ok INTEGER NOT NULL DEFAULT 0")
 
     def _exec(self, sql: str, params=(), *, commit: bool = False, many: bool = False):
         with self._lock:
@@ -163,6 +177,24 @@ class Store:
             many=True,
         )
         return {r["corrected"]: r["n"] for r in rows}
+
+    # senders confirmed as spam with the "Yes, it's spam" button
+    def add_spam_sender(self, sender: str, message_id: str = "") -> None:
+        self._exec("INSERT OR REPLACE INTO spam_senders (from_addr, message_id, created_at) VALUES (?, ?, ?)",
+                   (sender.lower().strip(), message_id, self._clock()), commit=True)
+
+    def is_spam_sender(self, sender: str) -> bool:
+        return self._exec("SELECT 1 FROM spam_senders WHERE from_addr = ?", (sender.lower().strip(),)) is not None
+
+    def remove_spam_sender(self, sender: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM spam_senders WHERE from_addr = ?", (sender.lower().strip(),))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def spam_senders(self) -> List[Dict[str, Any]]:
+        rows = self._exec("SELECT * FROM spam_senders ORDER BY created_at DESC", (), many=True)
+        return [dict(r) for r in rows]
 
     # key value
     def get(self, key: str, default: Optional[str] = None) -> Optional[str]:

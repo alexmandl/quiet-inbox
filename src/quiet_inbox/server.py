@@ -24,10 +24,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Optional, Protocol
 
+from .gmail import SpamBlocked
 from .store import Store
 from .viewer import page_csp, render_index, render_message_page
 
-ACTIONS = ("archive", "mark-read", "unsubscribe")
+ACTIONS = ("archive", "mark-read", "unsubscribe", "spam")
+ACTION_METHODS = {"archive": "archive", "mark-read": "mark_read", "unsubscribe": "unsubscribe", "spam": "mark_spam"}
+SPAM_CONFIRM = ("Move this message to Spam in Gmail? Later suspected phishing from this sender that still passes "
+                "DMARC may go straight to Spam, except for webmail, shared sending platforms and lookalike domains.")
+SPAM_CONFIRM_ONCE = "Move this message to Spam in Gmail?"
 COOKIE_NAME = "qi_session"
 SESSION_TTL = 8 * 3600.0
 MAX_SESSIONS = 32
@@ -52,6 +57,8 @@ class Actions(Protocol):
 
     def unsubscribe(self, message_id: str) -> str: ...
 
+    def mark_spam(self, message_id: str) -> str: ...
+
 
 @dataclass
 class ServerOptions:
@@ -59,6 +66,9 @@ class ServerOptions:
     port: int = 8765
     token: str = ""
     allow_remote_images: bool = False
+    # The "Yes, it's spam" button (spam.enabled) and whether it also remembers the sender (spam.learn_senders).
+    allow_spam: bool = False
+    spam_learning: bool = False
 
 
 def is_loopback_host(host: str) -> bool:
@@ -233,8 +243,9 @@ def make_handler(opts: ServerOptions, store: Store, actions: Actions, keys: Keys
                 if record is None:
                     return self._deny(404, "not found")
                 sid = self._session()
+                confirm = (SPAM_CONFIRM if opts.spam_learning else SPAM_CONFIRM_ONCE) if opts.allow_spam else ""
                 page = render_message_page(record, lambda a, m: keys.csrf(sid, a, m),
-                                           allow_remote_images=opts.allow_remote_images)
+                                           allow_remote_images=opts.allow_remote_images, spam_confirm=confirm)
                 return self._send(200, page.encode("utf-8"), csp=page_csp(opts.allow_remote_images))
             return self._deny(404, "not found")
 
@@ -271,10 +282,12 @@ def make_handler(opts: ServerOptions, store: Store, actions: Actions, keys: Keys
                 return self._deny(404, "not found")
             if action == "unsubscribe" and record.get("suspicious"):
                 return self._deny(403, "refusing to unsubscribe from suspected phishing")
+            if action == "spam" and not (opts.allow_spam and record.get("suspicious")):
+                return self._deny(403, "the spam button is disabled or the message is not suspected phishing")
             try:
-                handler = {"archive": actions.archive, "mark-read": actions.mark_read,
-                           "unsubscribe": actions.unsubscribe}[action]
-                handler(mid)
+                getattr(actions, ACTION_METHODS[action])(mid)
+            except SpamBlocked as exc:
+                return self._deny(409, "the move to Spam was refused: %s" % exc)
             except Exception as exc:
                 return self._deny(502, "action failed: %s" % type(exc).__name__)
             return self._send(303, b"", headers={"Location": "/m/" + mid})

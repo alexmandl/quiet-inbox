@@ -41,6 +41,51 @@ digest:
   title: "Daily digest"
   lookback_hours: 24
   allow_remote_images: false
+  # Default true: the digest gets an attention line and, for each suspected phishing message, the sender
+  # address, date, reasons and an Open in Gmail link. Set false for the short form (with an empty timezone
+  # the digest is then the same as before this option existed).
+  suspicious_details: true
+  # IANA name such as "Europe/Berlin" for the dates in the digest. Empty means this machine's local time.
+  timezone: ""
+
+spam:
+  # Off by default: quiet-inbox never moves mail to Spam unless you turn this on. When on, a suspected
+  # phishing message in the viewer gets a "Yes, it's spam" button (POST, CSRF protected, asks to confirm).
+  enabled: false
+  # After you confirm a sender, later suspected phishing from it goes straight to Spam, but only with a
+  # trusted DMARC pass and no strong phishing signal. Never for the domains below or lookalikes of
+  # phishing.protected_domains. A message that matches one of your rules is never auto spammed: the rule
+  # decides. Has no effect unless spam.enabled is true. Use `quiet-inbox spam-senders` to list or forget senders.
+  # Default false, so one click never affects future mail; set true to remember confirmed senders.
+  learn_senders: false
+  never_learn_domains:
+    # webmail
+    - gmail.com
+    - googlemail.com
+    - outlook.com
+    - hotmail.com
+    - live.com
+    - yahoo.com
+    - icloud.com
+    - me.com
+    - aol.com
+    - proton.me
+    - protonmail.com
+    - gmx.com
+    - mail.com
+    - yandex.com
+    # shared sending platforms
+    - google.com
+    - substack.com
+    - mailchimp.com
+    - mcsv.net
+    - sendgrid.net
+    - amazonses.com
+    - constantcontact.com
+    - hubspotemail.net
+    - mailgun.org
+    - docusign.net
+    - dropbox.com
 
 server:
   host: "127.0.0.1"
