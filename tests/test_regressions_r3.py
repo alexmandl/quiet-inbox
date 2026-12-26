@@ -102,9 +102,10 @@ def test_duplicate_from_headers_flagged():
     assert any("more than one" in r for r in assess(msg).reasons)
 
 
-def test_multiple_from_never_archived():
+@pytest.mark.parametrize("sender", ["a@example.org, b@example.net", "Desk <a@example.org>, Team <a@example.org>"])
+def test_multiple_from_never_archived(sender):
     rule = RuleMatch("r", RuleAction(category="newsletter", archive=True))
-    msg = make_msg(sender="a@example.org, b@example.net")
+    msg = make_msg(sender=sender)
     assert decide(msg, TriageSection(auto_archive=True), "qi", rule=rule, verdict=ok_verdict()).archive is False
     single = make_msg(sender="a@example.org")
     assert decide(single, TriageSection(auto_archive=True), "qi", rule=rule, verdict=ok_verdict()).archive is True

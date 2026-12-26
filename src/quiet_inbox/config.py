@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import math
-
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -43,6 +43,8 @@ class TriageSection:
     require_gmail_category_corroboration: bool = True
     # Mail that fails SPF, DKIM or DMARC stays in the inbox, flagged.
     keep_suspicious_in_inbox: bool = True
+    protect_verification_codes: bool = True
+    always_highlight_senders: List[str] = field(default_factory=list)
     never_archive_senders: List[str] = field(default_factory=list)
     never_archive_domains: List[str] = field(default_factory=list)
     learned_min_corrections: int = 2
@@ -59,9 +61,34 @@ class LlmSection:
     base_url: str = "http://127.0.0.1:11434"
     model: str = "llama3.2:3b"
     timeout_seconds: float = 60.0
+    keep_alive: Optional[str] = None
+    chat_model: Optional[str] = None
+    chat_timeout_seconds: Optional[float] = None
     max_body_chars: int = 4000
     categories: List[str] = field(default_factory=lambda: list(DEFAULT_CATEGORIES))
     few_shot_examples: int = 8
+
+
+@dataclass
+class RulesChatSection:
+    enabled: bool = False
+    max_active_rules: int = 20
+    max_changes_per_hour: int = 10
+    draft_ttl_minutes: int = 30
+    max_body_bytes: int = 16384
+    protected_domains: List[str] = field(default_factory=list)
+    protected_senders: List[str] = field(default_factory=list)
+
+
+@dataclass
+class HorizonSection:
+    enabled: bool = False
+    model_dir: str = ""
+    log_file: str = "data/horizon.jsonl"
+    timeout_seconds: float = 15.0
+    queue_size: int = 16
+    failure_limit: int = 3
+    pause_seconds: float = 300.0
 
 
 @dataclass
@@ -69,6 +96,10 @@ class PhishingSection:
     trusted_authserv_ids: List[str] = field(default_factory=lambda: ["mx.google.com"])
     protected_domains: List[str] = field(default_factory=list)
     threshold: int = 3
+    payment_brands: Dict[str, List[str]] = field(default_factory=dict)
+    billing_domains: List[str] = field(default_factory=list)
+    payment_phrases: List[str] = field(default_factory=list)
+    learn_dismissed_senders: bool = False
 
 
 @dataclass
@@ -129,6 +160,8 @@ SECTIONS = {
     "gmail": GmailSection,
     "triage": TriageSection,
     "llm": LlmSection,
+    "rules_chat": RulesChatSection,
+    "horizon": HorizonSection,
     "phishing": PhishingSection,
     "digest": DigestSection,
     "spam": SpamSection,
@@ -143,6 +176,7 @@ class Config:
     base_dir: Path = field(default_factory=Path.cwd)
     gmail: GmailSection = field(default_factory=GmailSection)
     triage: TriageSection = field(default_factory=TriageSection)
+    horizon: HorizonSection = field(default_factory=HorizonSection)
     llm: LlmSection = field(default_factory=LlmSection)
     phishing: PhishingSection = field(default_factory=PhishingSection)
     digest: DigestSection = field(default_factory=DigestSection)
@@ -150,6 +184,7 @@ class Config:
     server: ServerSection = field(default_factory=ServerSection)
     send: SendSection = field(default_factory=SendSection)
     paths: PathsSection = field(default_factory=PathsSection)
+    rules_chat: RulesChatSection = field(default_factory=RulesChatSection)
 
     def resolve(self, value: str) -> Path:
         p = Path(os.path.expanduser(value))
@@ -158,6 +193,10 @@ class Config:
 
 def _check_type(section: str, name: str, default: Any, value: Any) -> Any:
     where = "%s.%s" % (section, name)
+    if default is None and section == "llm":
+        if value is None:
+            return None
+        default = 0.0 if name == "chat_timeout_seconds" else ""
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise ConfigError("%s must be true or false" % where)
@@ -170,6 +209,14 @@ def _check_type(section: str, name: str, default: Any, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigError("%s must be a number" % where)
         return float(value)
+    if isinstance(default, dict):
+        if not isinstance(value, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, list) and v
+            and all(isinstance(d, str) and d.strip(".") and "/" not in d
+                    and not any(c.isspace() for c in d) for d in v) for k, v in value.items()
+        ):
+            raise ConfigError("%s must map brand names to lists of domains" % where)
+        return {k: list(v) for k, v in value.items()}
     if isinstance(default, list):
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ConfigError("%s must be a list of strings" % where)
@@ -211,6 +258,37 @@ def config_from_dict(data: Dict[str, Any], base_dir: Optional[Path] = None) -> C
 
 
 def validate(cfg: Config) -> None:
+    for key, maximum in (("max_active_rules", 1000), ("max_changes_per_hour", 10000),
+                         ("draft_ttl_minutes", 30), ("max_body_bytes", 16384)):
+        if not 1 <= getattr(cfg.rules_chat, key) <= maximum:
+            raise ConfigError("rules_chat.%s must be between 1 and %d" % (key, maximum))
+    for key in ("chat_model", "keep_alive"):
+        value = getattr(cfg.llm, key)
+        if value is not None and not value.strip():
+            raise ConfigError("llm.%s must not be blank" % key)
+    timeout = cfg.llm.chat_timeout_seconds
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ConfigError("llm.chat_timeout_seconds must be finite and positive")
+    for key, maximum in (("queue_size", 1024), ("failure_limit", 100), ("timeout_seconds", 300),
+                         ("pause_seconds", 86400)):
+        value = getattr(cfg.horizon, key)
+        if not 0 < value <= maximum:
+            raise ConfigError("horizon.%s must be positive and at most %d" % (key, maximum))
+    patterns = [s.strip().lower() for s in cfg.triage.always_highlight_senders]
+    domain_label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    chat = cfg.rules_chat
+    chat.protected_domains = [d.strip().lower().rstrip(".") for d in chat.protected_domains]
+    chat.protected_senders = [a.strip().lower() for a in chat.protected_senders]
+    if any("@" in d for d in chat.protected_domains) or any(
+            "@" not in a or a.startswith("@") for a in chat.protected_senders):
+        raise ConfigError("rules_chat protections require exact domains and sender addresses")
+    for pattern in patterns + chat.protected_senders + ["@" + d for d in chat.protected_domains]:
+        local, _, domain = pattern.partition("@")
+        if (not re.fullmatch(r"[a-z0-9.!#$%&'+/=?^_~-]*", local) or ".." in local
+                or local.startswith(".") or local.endswith(".") or "." not in domain
+                or not all(re.fullmatch(domain_label, part) for part in domain.split("."))):
+            raise ConfigError("invalid protected sender or triage.always_highlight_senders pattern")
+    cfg.triage.always_highlight_senders = patterns
     for label, value in (("triage.archive_min_confidence", cfg.triage.archive_min_confidence),
                          ("triage.body_retention_days", cfg.triage.body_retention_days),
                          ("llm.timeout_seconds", cfg.llm.timeout_seconds)):

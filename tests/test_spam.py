@@ -46,6 +46,8 @@ class Transport:
         for mid, payload in self.messages.items():
             if "/messages/%s?" % mid in url:
                 return json.dumps(payload).encode()
+        if "format=minimal" in url:
+            return b'{"labelIds":["INBOX"]}'
         return b"{}"
 
     def modifies(self):
@@ -287,6 +289,7 @@ def test_gmail_failure_leaves_the_store_untouched(tmp_path):
     with pytest.raises(OSError):
         spam.mark_spam(client(failing), store, enabled_cfg(), "m1")
     assert store.get_message("m1")["category"] == "suspicious" and store.spam_senders() == []
+    assert spam.mark_not_suspicious(client(Transport()), store, enabled_cfg(), "m1") == "warning dismissed"
 
 
 def test_gmail_actions_wires_the_button(tmp_path):
@@ -660,3 +663,315 @@ def test_a_user_rule_wins_over_auto_spam_of_a_learned_sender(tmp_path):
     other.add_spam_sender("help@example.net")
     summary, _ = run_triage(tmp_path, enabled_cfg(), other, inbox_message())
     assert summary.spam == 1
+
+
+@pytest.mark.parametrize("action", [spam.mark_spam, spam.mark_not_suspicious])
+@pytest.mark.parametrize("failure", ["outside", "unavailable", "vanished"])
+def test_inbox_and_race_guards(tmp_path, action, failure):
+    store = Store(tmp_path / "db.sqlite3")
+    saved(store)
+    cfg = enabled_cfg()
+    cfg.phishing.learn_dismissed_senders = True
+    calls = []
+
+    class Mail:
+        def get_label_ids(self, mid):
+            calls.append("read")
+            if failure == "unavailable":
+                raise OSError("offline")
+            if failure == "vanished" and action == spam.mark_not_suspicious:
+                store.conn.execute("DELETE FROM messages")
+            return ["UNREAD"] if failure == "outside" else ["INBOX"]
+
+        def move_to_spam(self, mid, label):
+            calls.append("move")
+            store.conn.execute("DELETE FROM messages")
+
+    with pytest.raises(OSError if failure == "unavailable" else spam.SpamRefused):
+        action(Mail(), store, cfg, "m1")
+    assert calls == (["read", "move"] if failure == "vanished" and action == spam.mark_spam else ["read"])
+    assert not store.spam_senders() and not store.is_dismissed_sender("alerts@example.net")
+    if failure != "vanished":
+        assert not store.get_message("m1")["dismissed"]
+
+
+def test_local_dismissal_survives_restart_and_preserves_feedback(tmp_path):
+    from quiet_inbox.digest import item_from_record, render_digest
+    from quiet_inbox.feedback import detect_correction
+
+    path = tmp_path / "db.sqlite3"
+    store, transport = Store(path), Transport()
+    saved(store, subject="Account\r\nnotice", from_name="Example\nService")
+    before = render_digest([item_from_record(store.get_message("m1"))])
+    assert "Account notice" in before and "Example Service" in before and "Attention:" in before
+    actions = GmailActions(client(transport), store, config_from_dict({}))
+    actions.mark_not_suspicious("m1")
+    assert len(transport.calls) == 1 and transport.calls[0][0] == "GET"
+    store.close()
+    store = Store(path)
+    row = store.recent_messages()[0]
+    assert row["suspicious"] and row["dismissed"] and row["category"] == "suspicious"
+    assert row["label"] == LABEL and not detect_correction(row["label"], [LABEL], "quiet-inbox")
+    assert not store.is_dismissed_sender(row["from_addr"])
+    after = render_digest([item_from_record(row)])
+    assert "Account notice" in after and "Attention:" not in after and "Possible phishing" not in after
+    page = render_message_page(row, csrf)
+    assert "dismissed locally" in page and "/action/not-suspicious" not in page
+    with pytest.raises(spam.SpamRefused):
+        spam.mark_not_suspicious(client(transport), store, enabled_cfg(), "m1")
+
+
+@pytest.mark.parametrize("sender,auth_ok,expected", [
+    ("desk@example.net", 1, True), ("desk@example.net", 0, False),
+    ("desk@shared.example.org", 1, False), ("desk@webmail.example.org", 1, False),
+    ("desk@example.com", 1, False),
+])
+def test_opt_in_dismissal_learning(tmp_path, sender, auth_ok, expected):
+    cfg = enabled_cfg(never_learn_domains=["shared.example.org", "webmail.example.org"])
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+    saved(store, sender=sender, auth_ok=auth_ok)
+    spam.mark_not_suspicious(client(Transport()), store, cfg, "m1")
+    assert store.is_dismissed_sender(sender) is expected
+
+
+@pytest.mark.parametrize("case", ["weak", "strong", "multiple", "unauthenticated", "other", "disabled", "shared"])
+def test_pipeline_exempts_only_one_authenticated_weak_signal(tmp_path, case):
+    cfg = enabled_cfg()
+    cfg.phishing.threshold = 1
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+    saved(store, "old", sender="desk@example.net")
+    spam.mark_not_suspicious(client(Transport()), store, cfg, "old")
+    sender = {"multiple": "Example <desk@example.net>", "other": "other@example.net"}.get(case, "desk@example.net")
+    auth = {"strong": AUTH_SPF_FAIL, "unauthenticated": {"name": "Authentication-Results", "value": ""}}
+    if case == "disabled":
+        cfg.phishing.learn_dismissed_senders = False
+    if case == "shared":
+        cfg.spam.never_learn_domains.append("example.net")
+    summary, _ = run_triage(tmp_path, cfg, store, inbox_message(sender, auth.get(case, AUTH_PASS)))
+    assert summary.suspicious == int(case != "weak")
+    assert store.get_message("m1")["suspicious"] == summary.suspicious
+
+
+def test_not_suspicious_requires_session_origin_csrf_and_active_warning(tmp_path):
+    server, actions, store = make_srv(tmp_path, allow_spam=False)
+    actions.mark_not_suspicious = lambda mid: actions.calls.append(mid)
+    try:
+        keys = server.keys
+        path = "/action/not-suspicious"
+        headers = cookie(keys)
+        form = {"id": "bad", "csrf": tok(keys, "not-suspicious", "bad")}
+        page = req(server, "GET", "/m/bad", headers=headers)[1]
+        assert path in page and "Not suspicious" in page and form["csrf"] in page
+        assert req(server, "GET", path, headers=headers)[0].status == 405
+        assert req(server, "POST", path, form)[0].status == 401
+        for origin in ("https://example.com", "http://localhost:%d" % keys.port):
+            assert req(server, "POST", path, form, dict(headers, Origin=origin))[0].status == 403
+        assert req(server, "POST", path, dict(form, csrf=tok(keys, "spam", "bad")), headers)[0].status == 403
+        clean = {"id": "fine", "csrf": tok(keys, "not-suspicious", "fine")}
+        assert req(server, "POST", path, clean, headers)[0].status == 403
+        assert not actions.calls
+        assert req(server, "POST", path, form, headers)[0].status == 303
+        assert actions.calls == ["bad"]
+        store.update_message("bad", archived=1)
+        assert path not in req(server, "GET", "/m/bad", headers=headers)[1]
+        assert req(server, "POST", path, form, headers)[0].status == 403
+        assert actions.calls == ["bad"]
+    finally:
+        stop(server, store)
+
+
+def test_dismissal_rechecks_lookalikes(tmp_path, monkeypatch):
+    cfg = enabled_cfg()
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+    saved(store)
+    monkeypatch.setattr(spam.phishing, "is_lookalike", lambda domain, protected: domain == "example.net")
+    spam.mark_not_suspicious(client(Transport()), store, cfg, "m1")
+    assert store.get_message("m1")["dismissed"] and not store.is_dismissed_sender("alerts@example.net")
+
+
+def test_stale_spam_action_refused_by_server_and_backend(tmp_path):
+    server, actions, store = make_srv(tmp_path, allow_spam=True)
+    transport = Transport()
+    try:
+        saved(store, "old", archived=1)
+        assert store.dismiss("bad", "alerts@example.net", False)
+        for mid in ("old", "bad"):
+            form = {"id": mid, "csrf": tok(server.keys, "spam", mid)}
+            assert req(server, "POST", "/action/spam", form, cookie(server.keys))[0].status == 403
+            with pytest.raises(spam.SpamRefused):
+                spam.mark_spam(client(transport), store, enabled_cfg(), mid)
+        assert not actions.calls and not transport.calls
+    finally:
+        stop(server, store)
+
+
+def test_spam_sender_overrides_older_and_newer_dismissals(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    cfg = enabled_cfg()
+    cfg.phishing.threshold = 1
+    cfg.phishing.learn_dismissed_senders = True
+    sender = "alerts@example.net"
+    saved(store, "old")
+    assert store.dismiss("old", sender, True)
+    assert store.is_dismissed_sender(sender)
+    store.add_spam_sender(sender.upper())
+    assert not store.is_dismissed_sender(sender)
+    saved(store, "new")
+    assert store.dismiss("new", sender, True)
+    assert not store.dismissed_senders()
+    summary, _ = run_triage(tmp_path, cfg, store, inbox_message(sender))
+    assert summary.spam == 1
+    assert store.get_message("old")["dismissed"] and store.get_message("new")["dismissed"]
+
+
+def test_existing_spam_sender_conflict_cleared_on_open(tmp_path):
+    path = tmp_path / "db.sqlite3"
+    store = Store(path)
+    store.add_spam_sender("alerts@example.net")
+    with store.conn:
+        store.conn.execute("INSERT INTO dismissals VALUES ('old', 'alerts@example.net')")
+    store.close()
+    store = Store(path)
+    assert not store.is_dismissed_sender("alerts@example.net")
+    assert store.is_spam_sender("alerts@example.net")
+    store.close()
+
+
+def test_cli_lists_and_revokes_exemptions_without_restoring_warnings(tmp_path, capsys):
+    config = tmp_path / "config.yaml"
+    config.write_text("paths:\n  database: db.sqlite3\n", encoding="utf-8")
+    args = ["--config", str(config), "dismissed-senders"]
+    store = Store(tmp_path / "db.sqlite3")
+    for mid in ("first", "second"):
+        saved(store, mid)
+        assert store.dismiss(mid, "alerts@example.net", True)
+    assert main(args) == 0
+    assert capsys.readouterr().out.splitlines() == ["alerts@example.net"]
+    assert main(args + ["--forget", "Alerts@example.net"]) == 0
+    assert capsys.readouterr().out.strip() == "forgotten"
+    assert not store.is_dismissed_sender("alerts@example.net")
+    assert store.get_message("first")["dismissed"] and store.get_message("second")["dismissed"]
+    assert main(args) == 0
+    assert not capsys.readouterr().out
+    store.close()
+
+
+def test_duplicate_mailboxes_block_sender_learning_and_auto_spam(tmp_path, monkeypatch):
+    cfg = enabled_cfg()
+    store = Store(tmp_path / "db.sqlite3")
+    store.add_spam_sender("help@example.net")
+    sender = "Desk <help@example.net>, Team <help@example.net>"
+    msg = make_msg(sender=sender)
+    assert len(msg.from_addresses) == 1 and len(msg.from_mailboxes) == 2
+    assert any("more than one" in reason for reason in assess(msg).reasons)
+    weak = assess(make_msg(sender="Example Support <help@example.net>",
+                           extra_headers={"Reply-To": "desk@example.org", "Authentication-Results": AUTH_PASS["value"]}),
+                  protected_domains=["example.com"])
+    assert weak.suspicious and not weak.strong
+    assert not spam.should_auto_spam(cfg, store, msg, weak)
+    cfg.phishing.threshold = 8
+    monkeypatch.setattr("quiet_inbox.pipeline.feedback.learned_category", lambda *args: pytest.fail("ambiguous sender"))
+    run_triage(tmp_path, cfg, store, inbox_message(sender))
+    assert not store.get_message("m1")["auth_ok"]
+
+
+@pytest.mark.parametrize("spam_first", [False, True])
+def test_competing_warning_actions_only_one_succeeds(tmp_path, spam_first):
+    path = tmp_path / "db.sqlite3"
+    store, other = Store(path), Store(path)
+    saved(store)
+    cfg = enabled_cfg()
+    cfg.phishing.learn_dismissed_senders = True
+    winner, loser = spam.mark_spam, spam.mark_not_suspicious
+    if not spam_first:
+        winner, loser = loser, winner
+
+    calls = []
+
+    class Mail:
+        def get_label_ids(self, mid):
+            calls.append("read")
+            with pytest.raises(spam.SpamRefused, match="pending"):
+                loser(self, other, cfg, mid)
+            return ["INBOX"]
+
+        def move_to_spam(self, mid, label):
+            calls.append("move")
+
+    winner(Mail(), store, cfg, "m1")
+    assert calls == (["read", "move"] if spam_first else ["read"])
+    assert not other.conn.execute("SELECT * FROM pending_warnings").fetchall()
+    row = store.get_message("m1")
+    assert (row["category"] == spam.SPAM_CATEGORY) == spam_first
+    assert bool(row["dismissed"]) != spam_first
+    assert store.is_spam_sender(row["from_addr"]) == spam_first
+    assert store.is_dismissed_sender(row["from_addr"]) != spam_first
+    other.close()
+    store.close()
+
+
+def test_spam_learning_failure_rolls_back_local_move(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db.sqlite3")
+    saved(store, "old")
+    saved(store)
+    sender = "alerts@example.net"
+    assert store.dismiss("old", sender, True)
+
+    def fail(address):
+        raise RuntimeError("cannot clear exemption")
+
+    monkeypatch.setattr(store, "_clear_exemption", fail)
+    with pytest.raises(RuntimeError, match="cannot clear exemption"):
+        spam.mark_spam(client(Transport()), store, enabled_cfg(), "m1")
+    assert store.get_message("m1")["category"] == "suspicious"
+    assert store.is_dismissed_sender(sender) and not store.is_spam_sender(sender)
+    store.close()
+
+
+def test_warning_claim_expires_after_ten_minutes(tmp_path):
+    now = 1600
+    store = Store(tmp_path / "db.sqlite3", clock=lambda: now)
+    saved(store)
+    with store.conn:
+        store.conn.execute("INSERT INTO pending_warnings VALUES (?, ?)", ("m1", 1000))
+    transport = Transport()
+    with pytest.raises(spam.SpamRefused, match="pending"):
+        spam.mark_spam(client(transport), store, enabled_cfg(), "m1")
+    assert not transport.calls
+    now += 1
+    spam.mark_spam(client(transport), store, enabled_cfg(), "m1")
+    assert len(transport.modifies()) == 1
+    store.close()
+
+
+def test_legacy_warning_claim_migration(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "db.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE pending_warnings (message_id TEXT PRIMARY KEY)")
+    db.execute("INSERT INTO pending_warnings VALUES ('m1')")
+    db.commit()
+    db.close()
+    store = Store(path)
+    with store.reserve_warning("m1") as claimed:
+        assert claimed
+    store.close()
+
+
+def test_expired_warning_caller_cannot_release_new_claim(tmp_path):
+    from contextlib import ExitStack
+
+    now = 1000
+    store = Store(tmp_path / "db.sqlite3", clock=lambda: now)
+    with ExitStack() as replacement:
+        with store.reserve_warning("m1") as original:
+            assert original
+            now += 601
+            assert replacement.enter_context(store.reserve_warning("m1"))
+        with store.reserve_warning("m1") as competing:
+            assert not competing
+    store.close()

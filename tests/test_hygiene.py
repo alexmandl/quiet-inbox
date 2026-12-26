@@ -3,13 +3,14 @@
 Patterns are generic on purpose: this file must not contain any personal
 string itself, so sensitive fragments are assembled at runtime.
 """
+from fnmatch import fnmatchcase
 import re
 
 from conftest import ROOT
 
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "build", "dist"}
-TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".toml", ".txt", ".js", ".cfg", ".ini", ".example", ""}
-ALLOWED_EMAIL_DOMAINS = re.compile(r"(^|\.)(example\.(com|org|net)|example|test|invalid|localhost|co\.zz)$")
+TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".toml", ".txt", ".js", ".html", ".json", ".jsonl", ".cfg", ".ini", ".example", ""}
+ALLOWED_EMAIL_DOMAINS = re.compile(r"(^|\.)(example\.(com|org|net)|example|test|invalid|localhost)$")
 # API hosts used in URL validation tests (userinfo tricks), not mailboxes
 ALLOWED_API_HOSTS = {"gmail.googleapis.com"}
 
@@ -104,5 +105,33 @@ def test_readme_opening_and_no_hyphens_in_prose():
     prose = re.sub(r"```.*?```", "", readme, flags=re.S)
     prose = re.sub(r"`[^`]*`", "", prose)
     prose = re.sub(r"\(https?://[^)]*\)|https?://\S+", "", prose)
+    prose = re.sub(r"\]\(#[A-Za-z0-9_-]*\)", "]()", prose)
     prose = prose.replace("quiet-inbox", "")
     assert "-" not in prose and "\u2014" not in prose and "\u2013" not in prose
+
+
+ARTIFACTS = set("""
+*.db *.db-* *.sqlite* *.log *.log.* *.log.gz digest-*.html
+*.ckpt *.gguf *.pt *.pth *.bin *.safetensors *.onnx *.npy *.npz *.jsonl *.parquet
+*.pkl *.pickle *.joblib *.h5 *.hdf5 *.vec *.faiss *.index *.arrow *.csv *.tsv
+*.jsonl.* *.eml *.mbox *.mbx
+""".split())
+
+
+def test_no_artifacts_even_in_ignored_directories():
+    found = []
+    for path in ROOT.rglob("*"):
+        relative = path.relative_to(ROOT)
+        if relative.parts[0] == ".git" or not path.is_file():
+            continue
+        # Python packaging uses path configuration files with the same suffix as weights.
+        if relative.parts[0] in {".venv", "venv"} and "site-packages" in relative.parts and path.name == "distutils-precedence.pth":
+            continue
+        if any(fnmatchcase(path.name.lower(), pattern) for pattern in ARTIFACTS):
+            found.append(str(relative))
+    assert found == []
+
+
+def test_gitignore_covers_database_sidecars_and_model_artifacts():
+    patterns = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ARTIFACTS.issubset(patterns)

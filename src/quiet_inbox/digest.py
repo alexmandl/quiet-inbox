@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional, Sequence
 
+from .codes import digest_preview
 from .files import write_private_text
 from .sanitize import safe_url
 from .spam import SPAM_CATEGORY
@@ -40,6 +41,7 @@ class DigestItem:
     archived: bool = False
     from_addr: str = ""
     reasons: List[str] = field(default_factory=list)
+    always_highlighted: bool = False
 
 
 def _e(value: str) -> str:
@@ -52,14 +54,18 @@ def gmail_link(message_id: str) -> Optional[str]:
 
 def item_from_record(record: Dict) -> DigestItem:
     sender = record.get("from_name") or record.get("from_addr") or ""
+    category = record.get("category", "review")
+    if record.get("dismissed") and category == "suspicious":
+        category = "review"
     return DigestItem(
         message_id=record.get("id", ""),
         sender=sender,
         subject=record.get("subject", ""),
         snippet=record.get("snippet", ""),
-        category=record.get("category", "review"),
+        category=category,
         received_at=float(record.get("received_at") or 0),
-        suspicious=bool(record.get("suspicious")),
+        suspicious=bool(record.get("suspicious") and not record.get("dismissed")),
+        always_highlighted=bool(record.get("always_highlighted") and not record.get("suspicious")),
         archived=bool(record.get("archived")),
         from_addr=record.get("from_addr") or "",
         reasons=[str(r) for r in (record.get("phishing_reasons") or [])],
@@ -138,7 +144,8 @@ def render_digest(
                                              else _e(category.capitalize()), len(group)))
         for it in group:
             link = gmail_link(it.message_id)
-            subject = _e(it.subject or "(no subject)")
+            subject, snippet = digest_preview(it.subject or "", it.snippet or "")
+            subject = _e(" ".join((subject or "(no subject)").split()))
             if link:
                 subject = "<a href=\"%s\" rel=\"noopener noreferrer\">%s</a>" % (_e(link), subject)
             local = ""
@@ -146,8 +153,10 @@ def render_digest(
                 local = " <a class=\"meta\" href=\"%s/m/%s\" rel=\"noopener noreferrer\">open locally</a>" % (
                     _e(base.rstrip("/")), _e(it.message_id))
             warn = "<span class=\"warn\">Possible phishing. </span>" if it.suspicious else ""
+            if it.always_highlighted and not it.suspicious and category != "suspicious":
+                warn = "<strong>Highlighted sender</strong> "
             state = " <span class=\"meta\">(archived)</span>" if it.archived else ""
-            sender, detail = _e(it.sender), ""
+            sender, detail = _e(" ".join(it.sender.split())), ""
             if it.suspicious and suspicious_details:
                 sender = _e(_sender_line(it))
                 bits = [_e(format_when(it.received_at, timezone))]
@@ -158,7 +167,7 @@ def render_digest(
                 detail = "<div class=\"meta\">%s</div>" % " | ".join(bits)
             parts.append(
                 "<div class=\"item\">%s<div>%s%s%s</div><div class=\"from\">%s</div>%s<div class=\"snippet\">%s</div></div>"
-                % (warn, subject, state, local, sender, detail, _e(it.snippet[:300]))
+                % (warn, subject, state, local, sender, detail, _e(snippet[:300]))
             )
     parts.append("</body></html>")
     return "".join(parts)

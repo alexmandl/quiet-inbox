@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 
 import yaml
@@ -19,6 +20,7 @@ from .digest import item_from_record, render_digest, write_digest
 from .files import tighten_permissions, write_private_text
 from . import net
 from .gmail import EndpointNotAllowed, GmailClient, SendBlocked, SendPolicy, SpamBlocked, SpamPolicy
+from . import rules_chat, rules_chat_api
 from .pipeline import triage
 from .rules import RuleEngine, RuleError
 from .store import Store
@@ -78,6 +80,11 @@ class GmailActions:
             raise spam.SpamRefused("the spam button needs the loaded config")
         return spam.mark_spam(self.gmail, self.store, self.cfg, message_id)
 
+    def mark_not_suspicious(self, message_id: str) -> str:
+        if self.cfg is None:
+            raise spam.SpamRefused("missing configuration")
+        return spam.mark_not_suspicious(self.gmail, self.store, self.cfg, message_id)
+
     def unsubscribe(self, message_id: str) -> str:
         record = self.store.get_message(message_id) or {}
         if record.get("suspicious"):
@@ -110,7 +117,8 @@ def cmd_triage(cfg: Config, args) -> int:
     rules = RuleEngine.from_file(cfg.resolve(cfg.paths.rules))
     classifier = None
     if cfg.llm.enabled:
-        llm = OllamaClient(cfg.llm.base_url, cfg.llm.model, cfg.llm.timeout_seconds)
+        llm = OllamaClient(cfg.llm.base_url, cfg.llm.model, cfg.llm.timeout_seconds,
+                           keep_alive=cfg.llm.keep_alive)
         classifier = Classifier(llm, cfg.llm.categories, cfg.llm.max_body_chars)
     store = _store(cfg)
     try:
@@ -163,7 +171,9 @@ def cmd_serve(cfg: Config, args) -> int:
     token = _server_token(cfg)
     store = _store(cfg)
     opts = ServerOptions(cfg.server.host, cfg.server.port, token, cfg.digest.allow_remote_images,
-                         allow_spam=cfg.spam.enabled, spam_learning=cfg.spam.learn_senders)
+                         allow_spam=cfg.spam.enabled, spam_learning=cfg.spam.learn_senders,
+                         dismissal_learning=cfg.phishing.learn_dismissed_senders,
+                         digest_dir=cfg.resolve(cfg.digest.output_dir), config=cfg)
     server = make_server(opts, store, GmailActions(_gmail(cfg), store, cfg))
     print("viewer on %s (sign in with the token in %s)" % (_viewer_url(cfg), cfg.server.token_file))
     try:
@@ -189,6 +199,37 @@ def cmd_spam_senders(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_dismissed_senders(cfg: Config, args) -> int:
+    store = _store(cfg)
+    try:
+        if args.forget:
+            print("forgotten" if store.remove_dismissed_sender(args.forget) else "not in the list")
+        else:
+            for sender in store.dismissed_senders():
+                print(sender)
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_rules_chat(cfg: Config, args) -> int:
+    if not cfg.rules_chat.enabled:
+        raise ValueError("Enable rules_chat.enabled in your configuration first.")
+    key = rules_chat_api.COMMANDS.get(args.operation)
+    data = {}
+    if key:
+        value = args.value
+        if key == "rule":
+            value = rules_chat.parse_json(value)
+        data[key] = value
+    store = _store(cfg)
+    try:
+        print(json.dumps(rules_chat_api.run(store, cfg, args.operation, data), indent=2))
+    finally:
+        store.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="quiet-inbox", description="Local, privacy first Gmail triage.")
     p.add_argument("--config", default="config.yaml", help="path to config.yaml")
@@ -205,11 +246,22 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", help="run the local viewer on 127.0.0.1")
     s = sub.add_parser("spam-senders", help="list senders confirmed as spam, or forget one")
     s.add_argument("--forget", metavar="ADDRESS", help="stop sending this sender straight to Spam")
+    d = sub.add_parser("dismissed-senders", help="list remembered warning exemptions, or forget one")
+    d.add_argument("--forget", metavar="ADDRESS", help="restore warnings for this sender")
+    chat = sub.add_parser("rules-chat", help="preview and manage local rules")
+    operations = chat.add_subparsers(dest="operation", required=True)
+    for name in ("list", "history"):
+        operations.add_parser(name)
+    for name, key in rules_chat_api.COMMANDS.items():
+        arg = operations.add_parser(name)
+        arg.add_argument("value", metavar="RULE_JSON" if key == "rule" else key.upper(),
+                         type=int if key == "id" else str)
     return p
 
 
 COMMANDS = {"check": cmd_check, "auth": cmd_auth, "triage": cmd_triage, "learn": cmd_learn,
-            "digest": cmd_digest, "serve": cmd_serve, "spam-senders": cmd_spam_senders}
+            "digest": cmd_digest, "serve": cmd_serve, "spam-senders": cmd_spam_senders,
+            "dismissed-senders": cmd_dismissed_senders, "rules-chat": cmd_rules_chat}
 
 
 def main(argv: Optional[List[str]] = None) -> int:

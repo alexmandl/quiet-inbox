@@ -120,3 +120,81 @@ def test_never_archive_list():
     rule = RuleMatch("r", RuleAction(category="promotion", archive=True))
     triage = TriageSection(never_archive_domains=["example.org"])
     assert decide(make_msg(), triage, "qi", rule=rule, verdict=ok_verdict()).archive is False
+
+
+@pytest.mark.parametrize("text", [
+    '{"category":"review","category":"promotion"}',
+    '{"category":"promotion","confidence":0,"confidence":1}',
+    r'{"category":"promotion","reason":"first","rea\u0073on":"second"}',
+])
+def test_duplicate_model_keys_fail_closed(text):
+    result = parse_llm_output(text, DEFAULT_CATEGORIES)
+    assert (result.category, result.confidence, result.source) == ("review", 0, "fallback")
+
+
+def test_chat_options_and_schema(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def request(method, url, headers, data, timeout):
+        calls.append((json.loads(data), timeout))
+        return SimpleNamespace(body=b'{"message":{"content":"{}"}}')
+
+    monkeypatch.setattr("quiet_inbox.classifier.net.request", request)
+    client = OllamaClient("http://localhost", "base", 12)
+    client.chat("system", "user")
+    body, timeout = calls.pop()
+    assert timeout == 12 and body["model"] == "base" and "keep_alive" not in body
+    schema = {"type": "object", "properties": {"category": {"type": "string"}}}
+    client = OllamaClient("http://localhost", "base", 12, chat_model="alternate",
+                          chat_timeout_seconds=2.5, keep_alive="0")
+    client.chat("system", "user", format=schema)
+    body, timeout = calls.pop()
+    assert timeout == 2.5 and body["model"] == "alternate"
+    assert body["keep_alive"] == "0" and body["format"] == schema
+    with pytest.raises(ValueError):
+        client.chat("", "", format="text")
+
+
+def test_duplicate_keys_in_envelope_and_classification():
+    duplicate = b'{"message":{"content":"a","content":"b"}}'
+    client = OllamaClient("http://localhost", "model", transport=lambda *_: duplicate)
+    with pytest.raises(ValueError, match="duplicate"):
+        client.chat("", "", format={})
+    assert parse_llm_output('{"category":"personal","category":"promotion"}', DEFAULT_CATEGORIES).source == "fallback"
+
+
+@pytest.mark.parametrize("sender,extra,expected", [
+    ("News <news@example.com>", {}, True),
+    ("news@example.com, other@example.org", {}, False),
+    ("news@example.com", {"From": "news@example.com"}, False),
+    ('"news@example.com" <other@example.org>', {}, False),
+    ("news@example.com.invalid", {}, False),
+    ("news@sub.example.com", {}, False),
+    ("news@example.com, invalid", {}, False),
+])
+def test_highlight_requires_one_authenticated_mailbox(sender, extra, expected):
+    msg = make_msg(sender=sender, extra_headers=extra)
+    policy = TriageSection(always_highlight_senders=["@example.com"])
+    assert decide(msg, policy, "q", verdict=ok_verdict()).always_highlighted is expected
+    assert not decide(msg, policy, "q", verdict=Verdict()).always_highlighted
+    verdict = ok_verdict()
+    verdict.add(3, "suspicious")
+    assert not decide(msg, policy, "q", verdict=verdict).always_highlighted
+
+
+def test_schema_reply_rejects_nested_duplicate_keys():
+    raw = json.dumps({"message": {"content": '{"result":{"score":1,"score":0}}'}}).encode()
+    client = OllamaClient("http://localhost", "model", transport=lambda *_: raw)
+    with pytest.raises(ValueError, match="duplicate"):
+        client.chat("", "", format={"type": "object"})
+
+
+@pytest.mark.parametrize("reply", [
+    json.dumps({"category": "personal", "confidence": 10**400}),
+    "[" * 2000 + "]" * 2000,
+])
+def test_malformed_numbers_and_deep_json_fall_back(reply):
+    result = Classifier(FakeLLM(reply), DEFAULT_CATEGORIES).classify(make_msg())
+    assert (result.category, result.confidence, result.source) == ("review", 0.0, "fallback")

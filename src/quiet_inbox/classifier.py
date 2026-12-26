@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import math
 import re
 import secrets
 import urllib.parse
@@ -14,7 +13,7 @@ from . import net
 from .message import Message
 
 CATEGORY_HINTS = {
-    "important": "needs the reader's attention or a reply soon",
+    "important": "needs the reader's attention or a reply soon, including verification and login codes",
     "personal": "written by a person to the reader, not automated",
     "finance": "bills, receipts, statements, payments",
     "newsletter": "editorial content the reader subscribed to",
@@ -118,19 +117,27 @@ def build_user_prompt(msg: Message, examples: Sequence[str], max_body_chars: int
 _ALLOWED_KEYS = frozenset({"category", "confidence", "reason"})
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate model output key")
+        result[key] = value
+    return result
+
+
 def parse_llm_output(text: str, categories: Sequence[str]) -> Classification:
     """Accept only one complete JSON object with the expected fields and types."""
     try:
-        data = json.loads((text or "").strip())
-    except (TypeError, ValueError):
+        data = json.loads((text or "").strip(), object_pairs_hook=_unique_object)
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return Classification("review", 0.0, "unparseable model output", "fallback")
     if not isinstance(data, dict) or "category" not in data or not set(data) <= _ALLOWED_KEYS:
         return Classification("review", 0.0, "model output does not match the schema", "fallback")
     raw_cat, raw_conf, reason = data.get("category"), data.get("confidence", 0.0), data.get("reason", "")
     if not isinstance(raw_cat, str) or not isinstance(reason, str):
         return Classification("review", 0.0, "model output does not match the schema", "fallback")
-    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not math.isfinite(raw_conf) \
-            or not 0.0 <= float(raw_conf) <= 1.0:
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not 0 <= raw_conf <= 1:
         return Classification("review", 0.0, "model returned an invalid confidence", "fallback")
     category = raw_cat.strip().lower()
     if category not in {str(c).strip().lower() for c in categories}:
@@ -145,21 +152,35 @@ OllamaTransport = Callable[[str, bytes], bytes]
 class OllamaClient:
     """Talks only to an Ollama server on the loopback interface."""
 
-    def __init__(self, base_url: str, model: str, timeout: float = 60.0, transport: Optional[OllamaTransport] = None):
+    def __init__(self, base_url: str, model: str, timeout: float = 60.0, transport: Optional[OllamaTransport] = None,
+                 *, keep_alive: Optional[str] = None, chat_model: Optional[str] = None,
+                 chat_timeout_seconds: Optional[float] = None):
         if not is_loopback_url(base_url):
             raise ValueError("Ollama base_url must point to localhost so email never leaves this machine")
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.keep_alive = keep_alive
+        self.chat_model = chat_model or model
+        self.chat_timeout_seconds = timeout if chat_timeout_seconds is None else chat_timeout_seconds
         self._transport = transport
 
-    def chat(self, system: str, user: str) -> str:
+    def chat(self, system: str, user: str, *, format: str | dict = "json") -> str:
+        return self._request(system, user, format, self.chat_model, self.chat_timeout_seconds)
+
+    def classification(self, system: str, user: str) -> str:
+        return self._request(system, user, "json", self.model, self.timeout)
+
+    def _request(self, system, user, format, model, timeout):
+        if format != "json" and not isinstance(format, dict):
+            raise ValueError("format must be json or a JSON schema object")
         url = self.base_url + "/api/chat"
         body = json.dumps(
             {
-                "model": self.model,
+                "model": model,
+                **({"keep_alive": self.keep_alive} if self.keep_alive is not None else {}),
                 "stream": False,
-                "format": "json",
+                "format": format,
                 "options": {"temperature": 0},
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             }
@@ -168,10 +189,15 @@ class OllamaClient:
             raw = self._transport(url, body)
         else:
             raw = net.request(
-                "POST", url, headers={"Content-Type": "application/json"}, data=body, timeout=self.timeout
+                "POST", url, headers={"Content-Type": "application/json"}, data=body, timeout=timeout
             ).body
-        data = json.loads(raw.decode("utf-8"))
-        return str((data.get("message") or {}).get("content", ""))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        content = (data.get("message") or {}).get("content", "")
+        if not isinstance(content, str):
+            raise ValueError("expected a text reply")
+        if isinstance(format, dict):
+            json.loads(content, object_pairs_hook=_unique_object)
+        return content
 
 
 class Classifier:
@@ -185,7 +211,8 @@ class Classifier:
         system = build_system_prompt(self.categories, nonce)
         user = build_user_prompt(msg, examples, self.max_body_chars, nonce)
         try:
-            raw = self.llm.chat(system, user)
+            request = getattr(self.llm, "classification", self.llm.chat)
+            raw = request(system, user)
         except Exception as exc:  # network errors, bad JSON from the server
             return Classification("review", 0.0, "local model unavailable: %s" % type(exc).__name__, "fallback",
                                   transient=True)

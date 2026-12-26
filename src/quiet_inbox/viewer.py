@@ -10,12 +10,28 @@ from .spam import SPAM_CATEGORY
 
 CsrfFactory = Callable[[str, str], str]
 
+_DARK = "color-scheme:dark;--bg:#17191c;--fg:#eee;--muted:#b8bec7;--link:#94caff;--warn:#52252b;--alert:#ffd5d5"
 PAGE_STYLE = """
-body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#222}
-.meta{color:#666;font-size:13px}.warn{background:#fde8e8;color:#a40000;padding:8px;border-radius:6px}
-.actions form{display:inline-block;margin-right:8px}.body{border-top:1px solid #ddd;margin-top:16px;padding-top:16px;overflow-wrap:anywhere}
-.qi-img-blocked{color:#999;font-size:12px}
-"""
+:root{color-scheme:light;--bg:#fff;--fg:#222;--muted:#666;--link:#164ea0;--warn:#fde8e8;--alert:#a40000}
+@media (prefers-color-scheme:dark){:root:not([data-theme]){%s}}
+:root[data-theme="dark"]{%s}
+a{color:var(--link)}
+#theme-toggle{float:right}
+.rules-chat{overflow-wrap:anywhere}
+.rules-chat textarea{width:100%%;box-sizing:border-box;font:inherit}
+.rules-chat button{padding:8px;margin:4px}
+.rules-chat article{border-top:1px solid var(--muted);padding:12px 0}
+.calendar{width:100%%;text-align:center;table-layout:fixed}
+.calendar td{padding:6px 0;color:var(--muted)}
+.calendar a{display:block;overflow-wrap:anywhere}
+.calendar [aria-current]{background:var(--fg);color:var(--bg)}
+.digest .item{margin:1em 0}.digest .from,.digest .snippet{color:var(--muted)}
+.digest .attention{background:var(--warn);color:var(--alert);padding:8px}
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:var(--fg);background:var(--bg)}
+.meta{color:var(--muted);font-size:13px}.warn{background:var(--warn);color:var(--alert);padding:8px;border-radius:6px}
+.actions form{display:inline-block;margin-right:8px}.body{border-top:1px solid var(--muted);margin-top:16px;padding-top:16px;overflow-wrap:anywhere}
+.qi-img-blocked{color:var(--muted);font-size:12px}
+""" % (_DARK, _DARK)
 
 
 def page_csp(allow_remote_images: bool) -> str:
@@ -30,11 +46,13 @@ def _e(value) -> str:
     return html.escape(str(value or ""), quote=True)
 
 
-def _layout(title: str, body: str) -> str:
+def layout(title: str, body: str) -> str:
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<meta name=\"referrer\" content=\"no-referrer\"><title>%s</title><style>%s</style></head>"
-        "<body>%s<script src=\"/static/viewer.js\"></script></body></html>" % (_e(title), PAGE_STYLE, body)
+        '<body><button type="button" id="theme-toggle" hidden>Dark mode</button>'
+        "%s<script src=\"/static/viewer.js\"></script></body></html>" % (_e(title), PAGE_STYLE, body)
     )
 
 
@@ -49,7 +67,7 @@ def _form(action: str, message_id: str, label: str, csrf: CsrfFactory, confirm: 
     )
 
 
-def render_index(records: Iterable[Dict]) -> str:
+def render_index(records: Iterable[Dict], *, rules_chat=False) -> str:
     rows = []
     for r in records:
         rows.append(
@@ -57,11 +75,14 @@ def render_index(records: Iterable[Dict]) -> str:
             % (_e(r["id"]), _e(r.get("subject") or "(no subject)"), _e(r.get("from_name") or r.get("from_addr")),
                _e(r.get("category")))
         )
-    return _layout("quiet-inbox", "<h1>Recent messages</h1><ul>%s</ul>" % "".join(rows))
+    body = '<a href="/digests">Digests</a><h1>Recent messages</h1><ul>%s</ul>' % "".join(rows)
+    if rules_chat:
+        body = '<a href="/rules-chat">Rules chat</a> | ' + body
+    return layout("quiet-inbox", body)
 
 
 def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images: bool = False,
-                        spam_confirm: str = "") -> str:
+                        spam_confirm: str = "", dismissal_learning: bool = False) -> str:
     """spam_confirm is the confirmation text of the "Yes, it's spam" button; empty hides the button."""
     mid = record["id"]
     if record.get("body_html"):
@@ -69,7 +90,9 @@ def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images:
     else:
         body = text_to_html(record.get("body_text") or record.get("snippet") or "")
     warn = ""
-    if record.get("suspicious"):
+    if record.get("dismissed"):
+        warn = '<p class="meta">Warning dismissed locally. Gmail labels are unchanged.</p>'
+    elif record.get("suspicious"):
         reasons = "; ".join(record.get("phishing_reasons") or [])
         warn = "<p class=\"warn\">Possible phishing: %s</p>" % _e(reasons)
     actions = [_form("archive", mid, "Archive", csrf), _form("mark-read", mid, "Mark read", csrf)]
@@ -78,8 +101,13 @@ def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images:
     if record.get("category") == SPAM_CATEGORY:
         warn += "<p class=\"meta\">This message was moved to Spam in Gmail.</p>"
         actions = []
-    elif spam_confirm and record.get("suspicious"):
-        actions.append(_form("spam", mid, "Yes, it's spam", csrf, spam_confirm))
+    elif record.get("suspicious") and not record.get("archived") and not record.get("dismissed"):
+        confirm = "Dismiss this warning locally and leave Gmail labels unchanged?"
+        if dismissal_learning:
+            confirm += " Eligible authenticated senders may be remembered for future warnings with one weak signal."
+        actions.append(_form("not-suspicious", mid, "Not suspicious", csrf, confirm))
+        if spam_confirm:
+            actions.append(_form("spam", mid, "Yes, it's spam", csrf, spam_confirm))
     link = gmail_link(mid)
     gmail = "<a data-gmail-url=\"%s\">Open in Gmail</a>" % _e(link) if link else ""
     content = (
@@ -96,4 +124,4 @@ def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images:
             body,
         )
     )
-    return _layout(record.get("subject") or "message", content)
+    return layout(record.get("subject") or "message", content)

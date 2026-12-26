@@ -1,8 +1,4 @@
-"""Confirmed spam: the "Yes, it's spam" button and sender learning.
-
-Everything here is off until spam.enabled is true. Moving mail to Spam is reversible in Gmail, but it hides
-the message, so it needs an explicit click, and learned senders are limited to cases that are safe to automate.
-"""
+"""Review local phishing warnings and optionally move confirmed spam in Gmail."""
 from __future__ import annotations
 
 from typing import Iterable, Optional
@@ -12,10 +8,7 @@ from .config import Config, SpamSection
 from .decision import authenticated
 from .message import Message
 from .phishing import Verdict
-from .store import Store
-
-# Stored category of a message that was moved to Spam. Kept apart from rule categories on purpose.
-SPAM_CATEGORY = "moved-to-spam"
+from .store import SPAM_CATEGORY, Store
 
 
 class SpamRefused(ValueError):
@@ -62,7 +55,7 @@ def should_auto_spam(cfg: Config, store: Store, msg: Message, verdict: Verdict) 
         return False
     if not verdict.suspicious or verdict.strong or not authenticated(verdict):
         return False  # strong signals (failed checks, impersonation) always stay in the inbox with a warning
-    if len(msg.from_addresses) != 1 or len(msg.header_all("from")) != 1:
+    if len(msg.from_mailboxes) != 1 or len(msg.header_all("from")) != 1:
         return False
     addr = msg.from_addr
     return store.is_spam_sender(addr) and _can_learn(cfg, addr)
@@ -72,20 +65,54 @@ def mark_spam(gmail, store: Store, cfg: Config, message_id: str) -> str:
     """The button: move one suspected phishing message to Spam and remember its sender when that is safe."""
     if not cfg.spam.enabled:
         raise SpamRefused("the spam button is disabled (spam.enabled is false)")
-    record: Optional[dict] = store.get_message(message_id)
-    if record is None:
-        raise SpamRefused("unknown message")
-    if record.get("category") == SPAM_CATEGORY:
-        return "already in spam"
-    if not record.get("suspicious"):
-        raise SpamRefused("only suspected phishing can be marked as spam")
-    gmail.move_to_spam(message_id, record.get("label") or "")
-    # like the pipeline, keep no body or snippet for mail the user called spam
-    store.update_message(message_id, category=SPAM_CATEGORY, label="", source="user", archived=1,
-                         body_text="", body_html="", snippet="")
-    sender = record.get("from_addr") or ""
-    # only a message with a trusted DMARC pass and a single From proves the sender is not spoofed
-    if record.get("auth_ok") and cfg.spam.learn_senders and _can_learn(cfg, sender):
-        store.add_spam_sender(sender, message_id)
-        return "moved to spam, sender remembered"
-    return "moved to spam"
+    with store.reserve_warning(message_id) as claimed:
+        if not claimed:
+            raise SpamRefused("another action is pending for this message")
+        record: Optional[dict] = store.get_message(message_id)
+        if record is None:
+            raise SpamRefused("unknown message")
+        if record.get("category") == SPAM_CATEGORY:
+            return "already in spam"
+        if not _active_warning(record):
+            raise SpamRefused("only suspected phishing can be marked as spam")
+        _require_inbox(gmail, message_id)
+        gmail.move_to_spam(message_id, record.get("label") or "")
+        sender = record["from_addr"]
+        remember = bool(record["auth_ok"] and cfg.spam.learn_senders and _can_learn(cfg, sender))
+        if not store.mark_spam(message_id, sender, remember):
+            raise SpamRefused("Gmail moved the message but the local warning is no longer available")
+        return "moved to spam, sender remembered" if remember else "moved to spam"
+
+
+def _active_warning(record: dict) -> bool:
+    return (record["category"] == "suspicious" and record["suspicious"]
+            and not record["archived"] and not record["dismissed"])
+
+
+def _require_inbox(gmail, message_id: str) -> None:
+    if "INBOX" not in gmail.get_label_ids(message_id):
+        raise SpamRefused("the message is no longer in the inbox")
+
+
+def mark_not_suspicious(gmail, store: Store, cfg: Config, message_id: str) -> str:
+    """Dismiss a local warning without changing the Gmail labels used for feedback."""
+    with store.reserve_warning(message_id) as claimed:
+        if not claimed:
+            raise SpamRefused("another action is pending for this message")
+        record = store.get_message(message_id)
+        if not record or not _active_warning(record):
+            raise SpamRefused("no active warning for this message")
+        _require_inbox(gmail, message_id)
+        remember = (cfg.phishing.learn_dismissed_senders and record["auth_ok"]
+                    and _can_learn(cfg, record["from_addr"]))
+        if not store.dismiss(message_id, record["from_addr"], bool(remember)):
+            raise SpamRefused("the local warning is no longer available")
+        return "warning dismissed"
+
+
+def dismissed_sender_matches(cfg: Config, store: Store, msg: Message, verdict: Verdict) -> bool:
+    """An exemption covers only one weak signal on authenticated mail."""
+    return (cfg.phishing.learn_dismissed_senders and verdict.suspicious and not verdict.strong
+            and len(verdict.reasons) == 1 and authenticated(verdict)
+            and len(msg.header_all("from")) == len(msg.from_mailboxes) == 1
+            and store.is_dismissed_sender(msg.from_addr) and _can_learn(cfg, msg.from_addr))

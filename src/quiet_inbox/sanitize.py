@@ -66,7 +66,7 @@ def safe_url(value: Optional[str]) -> Optional[str]:
         parts = urllib.parse.urlsplit(cleaned)
     except ValueError:
         return None
-    if parts.scheme.lower() not in SAFE_SCHEMES or not parts.netloc:
+    if parts.scheme.lower() not in SAFE_SCHEMES or not parts.netloc or "\\" in parts.netloc:
         return None
     return cleaned
 

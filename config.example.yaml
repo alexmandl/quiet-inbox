@@ -13,6 +13,13 @@ triage:
   require_gmail_category_corroboration: true
   # Mail that fails SPF, DKIM or DMARC stays in the inbox with a warning.
   keep_suspicious_in_inbox: true
+  # Keep login and verification codes unread, even when a rule would archive them.
+  # Suspected phishing still follows the phishing policy.
+  protect_verification_codes: true
+  # Highlight authenticated senders and keep their mail unread in the inbox.
+  # Example: ["news@example.com", "@updates.example.com"]
+  # Suspected phishing never receives a highlight.
+  always_highlight_senders: []
   never_archive_senders: []
   never_archive_domains: [example.org]
   learned_min_corrections: 2
@@ -26,18 +33,56 @@ llm:
   base_url: "http://127.0.0.1:11434"   # must be localhost
   model: "llama3.2:3b"
   timeout_seconds: 60
+  # Optional Ollama settings. Omit keep_alive to use the server default.
+  # keep_alive: "5m"  # Use "0" to unload after each call.
+  # chat_model: "llama3.2:3b"  # Defaults to model.
+  # chat_timeout_seconds: 30  # Defaults to timeout_seconds.
   max_body_chars: 4000
   categories: [important, personal, finance, newsletter, promotion, notification, social, review]
   few_shot_examples: 8
+
+rules_chat:
+  # Optional local proposals. Review the preview and activate each draft yourself.
+  enabled: false
+  max_active_rules: 20
+  max_changes_per_hour: 10  # Activations and reactivations. You can always pause or undo.
+  draft_ttl_minutes: 30
+  max_body_bytes: 16384  # May be lowered.
+  # Keep these senders and domains safe from lower priority categories.
+  protected_domains: []
+  protected_senders: []
+
+horizon:
+  # Experimental prompt injection scoring. Install the horizon extra and supply
+  # a local safetensors binary classifier and tokenizer (class 1 means injection).
+  # No downloads. Scores never affect decisions. Dry runs skip scoring.
+  enabled: false
+  model_dir: ""
+  # Only hashed message IDs, timestamps, scores, labels, latency and status.
+  log_file: "data/horizon.jsonl"
+  timeout_seconds: 15  # Includes model startup on the first request.
+  queue_size: 16  # Drop new observations when full.
+  failure_limit: 3
+  pause_seconds: 300
 
 phishing:
   trusted_authserv_ids: [mx.google.com]
   # Domains you care about; senders that imitate them get flagged.
   protected_domains: [example.com]
   threshold: 3
+  # These settings extend the built-in payment checks. Use domains without schemes.
+  # payment_brands: {"Sample Service": [service.example.org], "Example Bank": [bank.example.net]}
+  # billing_domains: [billing.example.com]
+  # payment_phrases: ["renewal could not be completed"]
+  payment_brands: {}
+  billing_domains: []
+  payment_phrases: []
+  # "Not suspicious" always dismisses just the local warning. Optionally remember
+  # eligible senders for authenticated mail with exactly one weak signal.
+  learn_dismissed_senders: false
 
 digest:
-  output_dir: "data/digests"
+  output_dir: "data/digests"  # The authenticated calendar scans this folder on each visit.
   title: "Daily digest"
   lookback_hours: 24
   allow_remote_images: false
@@ -45,7 +90,7 @@ digest:
   # address, date, reasons and an Open in Gmail link. Set false for the short form (with an empty timezone
   # the digest is then the same as before this option existed, apart from the Suspected phishing heading).
   suspicious_details: true
-  # IANA name such as "Europe/Berlin" for the dates in the digest. Empty means this machine's local time.
+  # Optional IANA time zone for digest dates. Empty uses this machine's local time.
   timezone: ""
 
 spam:

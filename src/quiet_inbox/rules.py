@@ -184,7 +184,7 @@ def _domain_matches(domain: str, wanted: str) -> bool:
 
 def _rule_matches(rule: Rule, msg: Message) -> bool:
     m = rule.match
-    if ("from" in m or "from_domain" in m) and (len(msg.from_addresses) != 1 or len(msg.header_all("from")) != 1):
+    if ("from" in m or "from_domain" in m) and (len(msg.from_mailboxes) != 1 or len(msg.header_all("from")) != 1):
         return False  # sender rules only apply to a single, unambiguous From address
     if "from" in m and not any(fnmatch.fnmatchcase(msg.from_addr, p) for p in m["from"]):
         return False

@@ -6,10 +6,13 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .files import ensure_private_dir
+
+SPAM_CATEGORY = "moved-to-spam"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -31,7 +34,11 @@ CREATE TABLE IF NOT EXISTS messages (
     body_html TEXT NOT NULL DEFAULT '',
     unsubscribe_url TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
-    auth_ok INTEGER NOT NULL DEFAULT 0
+    always_highlighted INTEGER NOT NULL DEFAULT 0,
+    auth_ok INTEGER NOT NULL DEFAULT 0,
+    safe_auth INTEGER NOT NULL DEFAULT 0,
+    payment_alert INTEGER NOT NULL DEFAULT 0,
+    chat_rule_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 CREATE TABLE IF NOT EXISTS corrections (
@@ -49,16 +56,60 @@ CREATE TABLE IF NOT EXISTS spam_senders (
     message_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_warnings (
+    message_id TEXT PRIMARY KEY,
+    claimed_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS dismissals (
+    message_id TEXT PRIMARY KEY,
+    remembered_sender TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_dismissals_sender ON dismissals(remembered_sender);
+CREATE TABLE IF NOT EXISTS chat_rules (
+    id INTEGER PRIMARY KEY,
+    rule_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('active', 'paused', 'undone')),
+    active_since REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_drafts (
+    token TEXT PRIMARY KEY,
+    rule_json TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    expires_at REAL NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS chat_history (
+    id INTEGER PRIMARY KEY,
+    rule_id INTEGER,
+    event TEXT NOT NULL,
+    rule_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_history_rule ON chat_history(rule_id, id);
+CREATE INDEX IF NOT EXISTS idx_chat_history_time ON chat_history(created_at);
+CREATE TRIGGER IF NOT EXISTS chat_no_update BEFORE UPDATE ON chat_history
+BEGIN SELECT RAISE(ABORT, 'history is append only'); END;
+CREATE TRIGGER IF NOT EXISTS chat_no_delete BEFORE DELETE ON chat_history
+BEGIN SELECT RAISE(ABORT, 'history is append only'); END;
+CREATE TRIGGER IF NOT EXISTS chat_no_replace BEFORE INSERT ON chat_history
+WHEN EXISTS (SELECT 1 FROM chat_history WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'history is append only'); END;
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
 
+_READ_MESSAGES = (
+    "SELECT messages.*, dismissals.message_id IS NOT NULL AS dismissed FROM messages "
+    "LEFT JOIN dismissals ON dismissals.message_id = messages.id "
+)
+
 MESSAGE_COLUMNS = (
     "id", "thread_id", "received_at", "from_addr", "from_name", "subject", "snippet", "category",
     "label", "source", "confidence", "archived", "suspicious", "phishing_reasons", "body_text",
-    "body_html", "unsubscribe_url", "created_at", "auth_ok",
+    "body_html", "unsubscribe_url", "created_at", "auth_ok", "safe_auth", "payment_alert",
+    "always_highlighted", "chat_rule_id",
 )
 
 
@@ -85,10 +136,24 @@ class Store:
 
     def _migrate(self) -> None:
         """Additive migrations for databases created by older versions."""
+        if "claimed_at" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(pending_warnings)")}:
+            self.conn.execute("ALTER TABLE pending_warnings ADD COLUMN claimed_at REAL NOT NULL DEFAULT 0")
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)")}
+        if "always_highlighted" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN always_highlighted INTEGER NOT NULL DEFAULT 0")
+        if "chat_rule_id" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN chat_rule_id INTEGER")
+        if "payment_alert" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN payment_alert INTEGER NOT NULL DEFAULT 0")
+        if "safe_auth" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN safe_auth INTEGER NOT NULL DEFAULT 0")
         if "auth_ok" not in cols:
             # 1 = trusted DMARC pass and a single From header; old rows stay 0 (unconfirmed)
             self.conn.execute("ALTER TABLE messages ADD COLUMN auth_ok INTEGER NOT NULL DEFAULT 0")
+
+        # Resolve conflicting sender preferences from older databases.
+        self.conn.execute("UPDATE dismissals SET remembered_sender = '' "
+                          "WHERE remembered_sender IN (SELECT from_addr FROM spam_senders)")
 
     def _exec(self, sql: str, params=(), *, commit: bool = False, many: bool = False):
         with self._lock:
@@ -97,6 +162,13 @@ class Store:
             if commit:
                 self.conn.commit()
             return rows
+
+    @contextmanager
+    def chat_transaction(self, *, write=False):
+        """Keep preview, revision checks and changes consistent across viewer and CLI."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield self.conn
 
     def close(self) -> None:
         with self._lock:
@@ -119,12 +191,13 @@ class Store:
         self._exec(sql, [data[c] for c in cols], commit=True)
 
     def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
-        row = self._exec("SELECT * FROM messages WHERE id = ?", (message_id,))
+        row = self._exec(_READ_MESSAGES + "WHERE id = ?", (message_id,))
         return self._row(row) if row else None
 
     def recent_messages(self, since: float = 0.0, limit: int = 500) -> List[Dict[str, Any]]:
         rows = self._exec(
-            "SELECT * FROM messages WHERE received_at >= ? ORDER BY received_at DESC LIMIT ?", (since, limit), many=True
+            _READ_MESSAGES + "WHERE received_at >= ? ORDER BY received_at DESC LIMIT ?",
+            (since, limit), many=True
         )
         return [self._row(r) for r in rows]
 
@@ -138,15 +211,81 @@ class Store:
             self.conn.commit()
             return max(cur.rowcount, 0)
 
-    def update_message(self, message_id: str, **changes: Any) -> None:
+    def update_message(self, message_id: str, **changes: Any) -> bool:
         bad = set(changes) - set(MESSAGE_COLUMNS) - {"id"}
         if bad or "id" in changes:
             raise ValueError("unknown or read only columns: %s" % sorted(bad | ({"id"} & set(changes))))
         if not changes:
-            return
+            return False
         cols = list(changes)
         sql = "UPDATE messages SET %s WHERE id = ?" % ", ".join("%s = ?" % c for c in cols)
-        self._exec(sql, [changes[c] for c in cols] + [message_id], commit=True)
+        with self._lock, self.conn:
+            return self.conn.execute(sql, [changes[c] for c in cols] + [message_id]).rowcount == 1
+
+    @contextmanager
+    def reserve_warning(self, message_id: str):
+        """Claim one message across connections without holding SQLite open during Gmail I/O."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            now = self._clock()
+            claimed = self.conn.execute(
+                "INSERT INTO pending_warnings(message_id, claimed_at) VALUES (?, ?) "
+                "ON CONFLICT(message_id) DO UPDATE SET claimed_at = excluded.claimed_at "
+                "WHERE pending_warnings.claimed_at < ?", (message_id, now, now - 600)
+            ).rowcount == 1
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                # A slow caller must not release a newer reservation.
+                self._exec("DELETE FROM pending_warnings WHERE message_id = ? AND claimed_at = ?",
+                           (message_id, now), commit=True)
+
+    def mark_spam(self, message_id: str, sender: str, remember: bool) -> bool:
+        """Finalize a Gmail move only while the same warning is still active."""
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE messages SET category = ?, label = '', source = 'user', archived = 1, "
+                "body_text = '', body_html = '', snippet = '' "
+                "WHERE id = ? AND from_addr = ? AND (NOT ? OR auth_ok) "
+                "AND category = 'suspicious' AND suspicious AND archived = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM dismissals WHERE message_id = messages.id)",
+                (SPAM_CATEGORY, message_id, sender, remember))
+            if cur.rowcount != 1:
+                return False
+            if remember:
+                self._add_spam_sender(sender, message_id)
+            return True
+
+    def dismiss(self, message_id: str, sender: str, remember: bool) -> bool:
+        # Recheck the row and take the address from it in the same statement.
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO dismissals (message_id, remembered_sender) "
+                "SELECT id, CASE WHEN ? AND auth_ok AND lower(from_addr) NOT IN "
+                "(SELECT from_addr FROM spam_senders) THEN lower(from_addr) ELSE '' END "
+                "FROM messages WHERE id = ? AND from_addr = ? AND suspicious "
+                "AND category = 'suspicious' AND archived = 0",
+                (remember, message_id, sender))
+            return cur.rowcount == 1
+
+    def is_dismissed_sender(self, sender: str) -> bool:
+        address = sender.lower().strip()
+        return bool(address and self._exec("SELECT 1 FROM dismissals WHERE remembered_sender = ?", (address,)))
+
+    def dismissed_senders(self) -> List[str]:
+        rows = self._exec("SELECT DISTINCT remembered_sender FROM dismissals "
+                          "WHERE remembered_sender != '' ORDER BY remembered_sender", many=True)
+        return [row["remembered_sender"] for row in rows]
+
+    def remove_dismissed_sender(self, sender: str) -> bool:
+        with self._lock, self.conn:
+            return self._clear_exemption(sender.lower().strip())
+
+    def _clear_exemption(self, address: str) -> bool:
+        cur = self.conn.execute("UPDATE dismissals SET remembered_sender = '' "
+                                "WHERE remembered_sender = ? AND remembered_sender != ''", (address,))
+        return cur.rowcount > 0
 
     @staticmethod
     def _row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -180,8 +319,14 @@ class Store:
 
     # senders confirmed as spam with the "Yes, it's spam" button
     def add_spam_sender(self, sender: str, message_id: str = "") -> None:
-        self._exec("INSERT OR REPLACE INTO spam_senders (from_addr, message_id, created_at) VALUES (?, ?, ?)",
-                   (sender.lower().strip(), message_id, self._clock()), commit=True)
+        with self._lock, self.conn:
+            self._add_spam_sender(sender, message_id)
+
+    def _add_spam_sender(self, sender: str, message_id: str) -> None:
+        address = sender.lower().strip()
+        self.conn.execute("INSERT OR REPLACE INTO spam_senders (from_addr, message_id, created_at) "
+                          "VALUES (?, ?, ?)", (address, message_id, self._clock()))
+        self._clear_exemption(address)
 
     def is_spam_sender(self, sender: str) -> bool:
         return self._exec("SELECT 1 FROM spam_senders WHERE from_addr = ?", (sender.lower().strip(),)) is not None

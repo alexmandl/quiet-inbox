@@ -2,6 +2,37 @@
    browser and only http and https URLs stay clickable. */
 (function () {
   "use strict";
+  var toggle = document.getElementById("theme-toggle");
+  var themeKey = "quiet-inbox-theme";
+  var system = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+  var theme;
+  try {
+    var saved = window.localStorage.getItem(themeKey);
+    if (saved === "light" || saved === "dark") { theme = saved; }
+  } catch (e) { /* Storage may be disabled. */ }
+
+  function darkMode() {
+    return theme ? theme === "dark" : Boolean(system && system.matches);
+  }
+
+  function showTheme() {
+    if (theme) { document.documentElement.setAttribute("data-theme", theme); }
+    toggle.setAttribute("aria-pressed", String(darkMode()));
+  }
+
+  if (toggle) {
+    showTheme();
+    toggle.hidden = false;
+    if (system && system.addEventListener) { system.addEventListener("change", showTheme); }
+    toggle.addEventListener("click", function () {
+      theme = darkMode() ? "light" : "dark";
+      showTheme();
+      try {
+        window.localStorage.setItem(themeKey, theme);
+      } catch (e) { /* Keep this page's choice even without storage. */ }
+    });
+  }
+
   var SAFE_PROTOCOL = /^https?:$/i;
   var ABSOLUTE_HTTP = /^https?:\/\//i;
 

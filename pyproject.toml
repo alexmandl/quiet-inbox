@@ -17,6 +17,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+horizon = ["torch", "transformers"]
 test = ["pytest>=7"]
 
 [project.scripts]

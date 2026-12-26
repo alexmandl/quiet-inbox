@@ -85,3 +85,8 @@ def test_example_rules_file_is_valid():
     from conftest import ROOT
     engine = RuleEngine.from_file(ROOT / "rules.example.yaml")
     assert len(engine.rules) >= 3
+
+
+def test_duplicate_sender_mailboxes_do_not_match(engine):
+    sender = "Desk <billing@example.net>, Team <billing@example.net>"
+    assert engine.match(make_msg(sender=sender)) is None

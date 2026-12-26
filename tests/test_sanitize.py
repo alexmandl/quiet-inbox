@@ -67,3 +67,11 @@ def test_unclosed_dangerous_tag_drops_rest():
 def test_attribute_quotes_escaped():
     out = sanitize_html('<a href="https://example.com/&quot;onmouseover=&quot;x" title="a&quot;b">t</a>')
     assert "onmouseover=\"" not in out and 'title="a&quot;b"' in out
+
+
+def test_backslash_in_authority_disables_link():
+    url = r"https://evil.example.net\@example.org/p"
+    assert safe_url(url) is None
+    assert "href=" not in sanitize_html('<a href="%s">Pay now</a>' % url)
+    path = r"https://example.org/path\name"
+    assert safe_url(path) == path

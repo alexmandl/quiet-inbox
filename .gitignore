@@ -18,12 +18,37 @@ rules.yaml
 data/
 logs/
 *.db
+*.db-*
 *.sqlite
 *.sqlite3
 *.sqlite3-journal
 *.sqlite*
 *.log
 *.html.tmp
+
+# local models, embeddings and training data
+*.ckpt
+*.gguf
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.npy
+*.npz
+*.jsonl
+*.parquet
+tokenizer.json
+tokenizer_config.json
+vocab.txt
+merges.txt
+*.model
+*.spm
+models/
+horizon/
+datasets/
+embeddings/
+*horizon*.log
 
 # backups and editor files
 *.bak
@@ -41,3 +66,23 @@ dist/
 *.egg-info/
 .pytest_cache/
 .coverage
+
+# Local models, indexes, datasets and mailbox exports
+*.pkl
+*.pickle
+*.joblib
+*.h5
+*.hdf5
+*.vec
+*.faiss
+*.index
+*.arrow
+*.csv
+*.tsv
+*.jsonl.*
+*.eml
+*.mbox
+*.mbx
+*.log.*
+*.log.gz
+digest-*.html

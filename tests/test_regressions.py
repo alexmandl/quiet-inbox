@@ -45,9 +45,9 @@ def test_single_hard_failure_is_suspicious(result):
 def test_compound_suffix_lookalikes():
     # .zz is an unassigned two letter code, used here as a stand in for a ccTLD
     assert is_lookalike("safebamk.co.zz", "safebank.co.zz")
-    v = assess(make_msg(sender="x@other.co.zz",
+    v = assess(make_msg(sender="x@other.example.org",
                         extra_headers={"Authentication-Results": "mx.google.com; spf=pass; dkim=pass; dmarc=pass",
-                                       "Reply-To": "y@safebank.co.zz"}))
+                                       "Reply-To": "y@safebank.example.net"}))
     assert any("Reply-To" in r for r in v.reasons)
 
 
