@@ -322,6 +322,16 @@ def test_page_shows_the_button_only_for_suspected_phishing_when_enabled():
     assert "moved to Spam in Gmail" in page and "/action/" not in page
 
 
+def test_dismissal_confirmation_explains_learning():
+    rec = {"id": "m1", "suspicious": 1, "body_text": "x"}
+    explanation = ("For this address, future authenticated mail may skip the warning"
+                   " only for the same weak reasons with no strong signals."
+                   " If a Reply-To mismatch was flagged, all Reply-To domains must also match."
+                   " Otherwise, future mail must have no Reply-To domains to skip the warning.")
+    assert explanation in render_message_page(rec, csrf, dismissal_learning=True)
+    assert explanation not in render_message_page(rec, csrf)
+
+
 class SpamActions:
     def __init__(self):
         self.calls = []
@@ -415,13 +425,14 @@ def test_server_refuses_the_button_when_disabled(tmp_path):
 
 AUTH_PASS = {"name": "Authentication-Results", "value": "mx.google.com; spf=pass; dkim=pass; dmarc=pass"}
 AUTH_SPF_FAIL = {"name": "Authentication-Results", "value": "mx.google.com; spf=fail; dkim=pass; dmarc=pass"}
+AUTH_SOFTFAIL = dict(AUTH_PASS, value=AUTH_PASS["value"].replace("spf=pass", "spf=softfail"))
 REPLY_TO = {"name": "Reply-To", "value": "desk@example.com"}
 
 
-def inbox_message(sender="Example Support <help@example.net>", auth=AUTH_PASS):
-    p = gmail_payload("m1", sender=sender, subject="Your account")
+def inbox_message(sender="Example Support <help@example.net>", auth=AUTH_PASS, mid="m1", subject="Your account"):
+    p = gmail_payload(mid, sender=sender, subject=subject)
     p["payload"]["headers"] += [auth, REPLY_TO]
-    return {"m1": p}
+    return {mid: p}
 
 
 def run_triage(tmp_path, cfg, store, messages, dry_run=False):
@@ -438,7 +449,15 @@ def test_known_spam_sender_goes_straight_to_spam(tmp_path):
     assert (summary.processed, summary.spam, summary.suspicious) == (1, 1, 1)
     rec = store.get_message("m1")
     assert (rec["category"], rec["source"], rec["suspicious"]) == (spam.SPAM_CATEGORY, "learned-spam", 1)
+    assert rec["reply_to_domains"] is None
     assert rec["body_text"] == "" and rec["body_html"] == "" and rec["snippet"] == ""
+
+
+def test_clean_mail_does_not_store_reply_domains(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    summary, _ = run_triage(tmp_path, enabled_cfg(), store, inbox_message(sender="help@example.net"))
+    assert summary.suspicious == 0
+    assert store.get_message("m1")["reply_to_domains"] is None
 
 
 def test_unknown_sender_is_only_flagged(tmp_path):
@@ -446,6 +465,7 @@ def test_unknown_sender_is_only_flagged(tmp_path):
     summary, t = run_triage(tmp_path, enabled_cfg(), store, inbox_message())
     assert summary.spam == 0 and summary.suspicious == 1
     assert store.get_message("m1")["category"] == "suspicious"
+    assert store.get_message("m1")["reply_to_domains"] == ["example.com"]
     assert all("SPAM" not in (b or {}).get("addLabelIds", []) for _, b in t.modifies())
 
 
@@ -735,13 +755,267 @@ def test_opt_in_dismissal_learning(tmp_path, sender, auth_ok, expected):
     assert store.is_dismissed_sender(sender) is expected
 
 
+@pytest.fixture
+def remembered_warning(tmp_path):
+    cfg = enabled_cfg()
+    assert cfg.phishing.threshold == 3
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+    first, transport = run_triage(tmp_path, cfg, store, inbox_message())
+    assert first.suspicious == 1
+    spam.mark_not_suspicious(client(transport), store, cfg, "m1")
+    assert store.is_dismissed_sender("help@example.net")
+
+    return cfg, store
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_matching_dismissal_at_default_threshold(tmp_path, remembered_warning, overwrite):
+    cfg, store = remembered_warning
+    if overwrite:
+        store.save_message(dict(store.get_message("m1"), phishing_reasons=[], reply_to_domains=["example.org"]))
+        assert store.get_message("m1")["phishing_reasons"] == []
+    later, _ = run_triage(tmp_path, cfg, store, inbox_message(mid="m2"))
+    assert later.suspicious == 0
+    assert not store.get_message("m2")["suspicious"]
+
+
+@pytest.mark.parametrize("case", [
+    "different", "extra", "spf", "dkim", "dmarc", "untrusted", "payment", "two addresses",
+    "defective from", "second malformed reply", "other sender", "shared", "webmail", "protected", "forgotten", "disabled",
+])
+def test_default_threshold_keeps_other_warnings(tmp_path, remembered_warning, case):
+    cfg, store = remembered_warning
+    messages = inbox_message(mid="m2")
+    headers = messages["m2"]["payload"]["headers"]
+    if case in ("different", "extra"):
+        headers[headers.index(AUTH_PASS)] = dict(AUTH_PASS, value="mx.google.com; spf=softfail; dmarc=pass")
+        if case == "different":
+            headers.remove(REPLY_TO)
+    elif case in ("spf", "dkim", "dmarc"):
+        value = AUTH_PASS["value"].replace(case + "=pass", case + "=fail")
+        headers[headers.index(AUTH_PASS)] = dict(AUTH_PASS, value=value)
+    elif case == "untrusted":
+        headers[headers.index(AUTH_PASS)] = dict(AUTH_PASS, value="mx.example.org; dmarc=pass")
+    elif case == "payment":
+        cfg.phishing.payment_brands = {"StreamBox": ["streambox.example"]}
+        messages = inbox_message(mid="m2", subject="StreamBox payment failed")
+    elif case == "two addresses":
+        messages = inbox_message("Example Support <help@example.net>, second@example.net", mid="m2")
+    elif case == "defective from":
+        messages = inbox_message("Example Support <help@example.net", mid="m2")
+    elif case == "second malformed reply":
+        headers.append(dict(REPLY_TO, value="malformed"))
+    elif case == "other sender":
+        messages = inbox_message("Example Support <other@example.net>", mid="m2")
+    elif case in ("shared", "webmail"):
+        sender = "help@shared.example.org" if case == "shared" else "help@webmail.example.org"
+        saved(store, "old", sender=sender, reply_to_domains=["example.com"],
+              phishing_reasons=store.get_message("m1")["phishing_reasons"])
+        assert store.dismiss("old", sender, True)
+        cfg.spam.never_learn_domains.append(sender.split("@")[1])
+        messages = inbox_message("Example Support <" + sender + ">", mid="m2")
+    elif case == "protected":
+        cfg.phishing.protected_domains.append("example.net")
+    elif case == "forgotten":
+        assert store.remove_dismissed_sender("help@example.net")
+    elif case == "disabled":
+        cfg.phishing.learn_dismissed_senders = False
+
+    later, _ = run_triage(tmp_path, cfg, store, messages)
+    assert later.suspicious == 1
+    row = store.get_message("m2")
+    assert row["suspicious"]
+    if case == "different":
+        assert set(row["phishing_reasons"]) == {
+            "display name mentions a protected brand from another domain", "SPF softfail"}
+    if case == "payment":
+        assert any("possible payment scam" in reason for reason in row["phishing_reasons"])
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ("other@example.org", 1),
+    ("other@EXAMPLE.COM.", 0),
+    ("Desk <other@EXAMPLE.COM.>", 0),
+    ("desk@example.com, malformed", 1),
+    ("desk@example.com., malformed", 1),
+    ("Team: desk@example.com;", 1),
+    ("desk@example.com, other@example.org", 1),
+])
+def test_dismissal_checks_all_reply_domains(tmp_path, remembered_warning, reply, expected):
+    cfg, store = remembered_warning
+    messages = inbox_message(mid="m2")
+    headers = messages["m2"]["payload"]["headers"]
+    headers[headers.index(REPLY_TO)] = dict(REPLY_TO, value=reply)
+    later, _ = run_triage(tmp_path, cfg, store, messages)
+    assert later.suspicious == expected
+    if expected:
+        assert store.get_message("m2")["phishing_reasons"] == store.get_message("m1")["phishing_reasons"]
+
+
+def test_dismissal_matches_exact_reply_domain_set(tmp_path):
+    cfg = enabled_cfg()
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+
+    def with_reply(mid, reply):
+        messages = inbox_message(mid=mid)
+        headers = messages[mid]["payload"]["headers"]
+        headers[headers.index(REPLY_TO)] = dict(REPLY_TO, value=reply)
+        return messages
+
+    first, transport = run_triage(tmp_path, cfg, store, with_reply("m1", "a@example.com, b@example.org"))
+    assert first.suspicious == 1
+    spam.mark_not_suspicious(client(transport), store, cfg, "m1")
+    same, _ = run_triage(tmp_path, cfg, store, with_reply("m2", "b@EXAMPLE.ORG, a@EXAMPLE.COM"))
+    assert same.suspicious == 0
+    subset, _ = run_triage(tmp_path, cfg, store, with_reply("m3", "a@example.com"))
+    assert subset.suspicious == 1
+    assert store.get_message("m3")["phishing_reasons"] == store.get_message("m1")["phishing_reasons"]
+
+
+@pytest.mark.parametrize("raw", ["bad json", '{}', '[""]', '["example.com", 1]'])
+def test_malformed_dismissed_reply_domains_keep_warning(tmp_path, remembered_warning, raw):
+    cfg, store = remembered_warning
+    with store.conn:
+        store.conn.execute("UPDATE dismissals SET reply_to_domains = ?", (raw,))
+    later, _ = run_triage(tmp_path, cfg, store, inbox_message(mid="m2"))
+    assert later.suspicious == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("reply", ["desk@example.net", "malformed"])
+def test_dismissal_without_reply_mismatch_requires_no_later_reply(tmp_path, legacy, reply):
+    cfg = enabled_cfg()
+    assert cfg.phishing.threshold == 3
+    cfg.phishing.learn_dismissed_senders = True
+    store = Store(tmp_path / "db.sqlite3")
+    messages = inbox_message(auth=AUTH_SOFTFAIL)
+    messages["m1"]["payload"]["headers"].remove(REPLY_TO)
+    first, transport = run_triage(tmp_path, cfg, store, messages)
+    assert first.suspicious == 1
+    assert store.get_message("m1")["reply_to_domains"] == []
+    spam.mark_not_suspicious(client(transport), store, cfg, "m1")
+    if legacy:
+        with store.conn:
+            store.conn.execute("UPDATE dismissals SET reply_to_domains = NULL")
+    messages = inbox_message(mid="m2", auth=AUTH_SOFTFAIL)
+    headers = messages["m2"]["payload"]["headers"]
+    headers[headers.index(REPLY_TO)] = dict(REPLY_TO, value=reply)
+    later, _ = run_triage(tmp_path, cfg, store, messages)
+    assert later.suspicious == 1
+    assert store.get_message("m2")["phishing_reasons"] == store.get_message("m1")["phishing_reasons"]
+    messages = inbox_message(mid="m3", auth=AUTH_SOFTFAIL)
+    messages["m3"]["payload"]["headers"].remove(REPLY_TO)
+    later, _ = run_triage(tmp_path, cfg, store, messages)
+    assert later.suspicious == 0
+    assert not store.get_message("m3")["suspicious"]
+
+
+@pytest.mark.parametrize("published", [True, False], ids=["709d8f9", "with-reasons"])
+def test_migration_leaves_legacy_reply_domains_unknown(tmp_path, remembered_warning, published):
+    import sqlite3
+
+    cfg, store = remembered_warning
+    reasons = store.get_message("m1")["phishing_reasons"]
+    store.close()
+    path = tmp_path / "legacy.sqlite3"
+    con = sqlite3.connect(str(path))
+    schema = store_schema().replace(",\n    reply_to_domains TEXT", "")
+    assert "reply_to_domains" not in schema
+    if published:
+        schema = schema.replace("remembered_sender TEXT NOT NULL DEFAULT '',\n    phishing_reasons TEXT NOT NULL DEFAULT '[]'",
+                                "remembered_sender TEXT NOT NULL DEFAULT ''")
+    con.executescript(schema)
+    con.execute("INSERT INTO messages (id, phishing_reasons) VALUES ('m1', ?)", (json.dumps(reasons),))
+    if published:
+        con.execute("INSERT INTO dismissals VALUES ('m1', 'help@example.net')")
+    else:
+        con.execute("INSERT INTO dismissals VALUES ('m1', 'help@example.net', ?)", (json.dumps(reasons),))
+    con.commit()
+    con.close()
+    store = Store(path)
+    assert store.dismissed_reasons("help@example.net") == [set(reasons)]
+    store.close()
+    store = Store(path)
+    assert store.get_message("m1")["reply_to_domains"] is None
+    assert store.conn.execute("SELECT reply_to_domains FROM dismissals").fetchone()[0] is None
+    assert store.dismissed_reasons("help@example.net") == [set(reasons)]
+    later, _ = run_triage(tmp_path, cfg, store, inbox_message(mid="m2"))
+    assert later.suspicious == 1
+    assert store.get_message("m2")["phishing_reasons"] == reasons
+    assert store.get_message("m2")["reply_to_domains"] == ["example.com"]
+
+
+def test_dismissal_does_not_cover_a_strict_subset(tmp_path):
+    cfg = enabled_cfg()
+    cfg.phishing.learn_dismissed_senders = True
+    assert cfg.phishing.threshold == 3
+    store = Store(tmp_path / "db.sqlite3")
+    first, transport = run_triage(tmp_path, cfg, store, inbox_message(auth=AUTH_SOFTFAIL))
+    assert first.suspicious == 1
+    spam.mark_not_suspicious(client(transport), store, cfg, "m1")
+    subset = {"display name mentions a protected brand from another domain",
+              "Reply-To points to a different domain"}
+    assert store.dismissed_reasons("help@example.net") == [subset | {"SPF softfail"}]
+    later, _ = run_triage(tmp_path, cfg, store, inbox_message(mid="m2"))
+    assert later.suspicious == 1
+    assert set(store.get_message("m2")["phishing_reasons"]) == subset
+
+
+@pytest.mark.parametrize("learn_senders", [True, False])
+def test_mark_spam_revokes_only_when_sender_is_learned(tmp_path, remembered_warning, learn_senders):
+    cfg, store = remembered_warning
+    cfg.spam.learn_senders = learn_senders
+    later, transport = run_triage(tmp_path, cfg, store, inbox_message(mid="m2", auth=AUTH_SOFTFAIL))
+    assert later.suspicious == 1
+    spam.mark_spam(client(transport), store, cfg, "m2")
+    assert store.get_message("m2")["reply_to_domains"] is None
+    if learn_senders:
+        assert store.conn.execute("SELECT reply_to_domains FROM dismissals").fetchone()[0] is None
+    assert store.is_spam_sender("help@example.net") is learn_senders
+    assert bool(store.dismissed_reasons("help@example.net")) is not learn_senders
+
+
+def test_migration_snapshots_dismissal_reasons_once(tmp_path):
+    path = tmp_path / "db.sqlite3"
+    store = Store(path)
+    saved(store, phishing_reasons=["original"], reply_to_domains=["example.com"])
+    with store.conn:
+        store.conn.execute("DROP TABLE dismissals")
+        store.conn.execute("CREATE TABLE dismissals (message_id TEXT PRIMARY KEY, remembered_sender TEXT NOT NULL)")
+        store.conn.execute("INSERT INTO dismissals VALUES ('m1', 'alerts@example.net'), ('missing', 'alerts@example.net')")
+    store.close()
+    store = Store(path)
+    assert store.dismissed_reasons("alerts@example.net") == [{"original"}]
+    assert store.dismissed_reasons("alerts@example.net", reply_to_domains={"example.com"}) == []
+    saved(store, phishing_reasons=["changed"])
+    store.close()
+    store = Store(path)
+    assert store.dismissed_reasons("alerts@example.net") == [{"original"}]
+    store.close()
+
+
+def test_dismissed_reasons_keeps_valid_warnings_separate(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    sender = "help@example.net"
+    samples = [["a", "b"], ["c"], "bad json", '{"a": 1}', ["a", 1], ["a", []], [], [""], ["a", "  "]]
+    for mid, reasons in enumerate(samples):
+        saved(store, str(mid), sender=sender, phishing_reasons=reasons)
+        assert store.dismiss(str(mid), sender, True)
+    warnings = store.dismissed_reasons(sender.upper())
+    assert len(warnings) == 2
+    assert {"b", "a"} in warnings and {"c"} in warnings
+
+
 @pytest.mark.parametrize("case", ["weak", "strong", "multiple", "unauthenticated", "other", "disabled", "shared"])
-def test_pipeline_exempts_only_one_authenticated_weak_signal(tmp_path, case):
+def test_pipeline_matches_single_authenticated_weak_signal(tmp_path, case):
     cfg = enabled_cfg()
     cfg.phishing.threshold = 1
     cfg.phishing.learn_dismissed_senders = True
     store = Store(tmp_path / "db.sqlite3")
-    saved(store, "old", sender="desk@example.net")
+    saved(store, "old", sender="desk@example.net", reply_to_domains=["example.com"],
+          phishing_reasons=["Reply-To points to a different domain"])
     spam.mark_not_suspicious(client(Transport()), store, cfg, "old")
     sender = {"multiple": "Example <desk@example.net>", "other": "other@example.net"}.get(case, "desk@example.net")
     auth = {"strong": AUTH_SPF_FAIL, "unauthenticated": {"name": "Authentication-Results", "value": ""}}
@@ -832,7 +1106,7 @@ def test_existing_spam_sender_conflict_cleared_on_open(tmp_path):
     store = Store(path)
     store.add_spam_sender("alerts@example.net")
     with store.conn:
-        store.conn.execute("INSERT INTO dismissals VALUES ('old', 'alerts@example.net')")
+        store.conn.execute("INSERT INTO dismissals (message_id, remembered_sender) VALUES ('old', 'alerts@example.net')")
     store.close()
     store = Store(path)
     assert not store.is_dismissed_sender("alerts@example.net")

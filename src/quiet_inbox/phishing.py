@@ -11,6 +11,8 @@ from typing import Iterable, List, Mapping, Optional, Sequence
 from .config import DEFAULT_NEVER_LEARN_DOMAINS
 from .message import Message
 
+REPLY_TO_MISMATCH = "Reply-To points to a different domain"
+
 # A result must start a clause ("spf=pass ..."); values inside properties such
 # as smtp.mailfrom=... are never read, so a crafted address cannot fake a pass.
 _CLAUSE = re.compile(r"^\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)(?:\s|$)", re.IGNORECASE)
@@ -507,6 +509,6 @@ def assess(
         verdict.add(2, "sender domain mixes Latin and other scripts")
     for reply in msg.reply_to_domains:
         if from_domains and not all(_related(reply, d) for d in from_domains):
-            verdict.add(1, "Reply-To points to a different domain", strong=False)
+            verdict.add(1, REPLY_TO_MISMATCH, strong=False)
             break
     return verdict

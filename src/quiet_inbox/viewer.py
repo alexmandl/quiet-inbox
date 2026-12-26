@@ -104,7 +104,10 @@ def render_message_page(record: Dict, csrf: CsrfFactory, *, allow_remote_images:
     elif record.get("suspicious") and not record.get("archived") and not record.get("dismissed"):
         confirm = "Dismiss this warning locally and leave Gmail labels unchanged?"
         if dismissal_learning:
-            confirm += " Eligible authenticated senders may be remembered for future warnings with one weak signal."
+            confirm += (" For this address, future authenticated mail may skip the warning"
+                        " only for the same weak reasons with no strong signals."
+                        " If a Reply-To mismatch was flagged, all Reply-To domains must also match."
+                        " Otherwise, future mail must have no Reply-To domains to skip the warning.")
         actions.append(_form("not-suspicious", mid, "Not suspicious", csrf, confirm))
         if spam_confirm:
             actions.append(_form("spam", mid, "Yes, it's spam", csrf, spam_confirm))

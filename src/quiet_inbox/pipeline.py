@@ -102,7 +102,8 @@ def _auto_spam(mid, msg, verdict, gmail, store, summary, dry_run, clock) -> bool
             "id": mid, "thread_id": msg.thread_id, "received_at": msg.internal_date or clock(),
             "from_addr": msg.from_addr, "from_name": msg.from_name, "subject": msg.subject,
             "category": spam.SPAM_CATEGORY, "label": "", "source": "learned-spam", "confidence": 1.0,
-            "archived": 1, "suspicious": 1, "phishing_reasons": verdict.reasons, "auth_ok": 1,
+            "archived": 1, "suspicious": 1, "phishing_reasons": verdict.reasons,
+            "auth_ok": 1,
         })
     return True
 
@@ -181,6 +182,7 @@ def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies
     summary.by_category[d.category] = summary.by_category.get(d.category, 0) + 1
     if dry_run:
         return  # a dry run changes nothing, not even the local store
+    active_warning = verdict.suspicious and d.category == "suspicious" and not d.archive
     store.save_message(
         {
             "id": mid,
@@ -199,6 +201,7 @@ def _triage_one(mid, cfg, gmail, store, rules, classifier, examples, keep_bodies
             "always_highlighted": int(d.always_highlighted),
             "suspicious": int(verdict.suspicious),
             "phishing_reasons": verdict.reasons,
+            "reply_to_domains": sorted(msg.reply_to_domains) if active_warning else None,
             "payment_alert": int(verdict.payment_alert),
             "safe_auth": int(sender_ok and rules_chat.safe_auth(verdict)),
             "auth_ok": int(authenticated(verdict) and len(msg.from_mailboxes) == 1

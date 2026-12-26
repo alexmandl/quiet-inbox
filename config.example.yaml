@@ -78,7 +78,10 @@ phishing:
   billing_domains: []
   payment_phrases: []
   # "Not suspicious" always dismisses just the local warning. Optionally remember
-  # eligible senders for authenticated mail with exactly one weak signal.
+  # eligible authenticated addresses. Suppress only warnings with exactly
+  # the same weak reasons and no strong signals. If a Reply-To mismatch
+  # was flagged, all Reply-To domains must match the dismissed warning.
+  # Otherwise, the new message must have no Reply-To domains.
   learn_dismissed_senders: false
 
 digest:

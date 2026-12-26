@@ -1,12 +1,14 @@
 """Review local phishing warnings and optionally move confirmed spam in Gmail."""
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from email import policy
+import re
+from typing import Iterable, Optional, Set
 
 from . import phishing
 from .config import Config, SpamSection
-from .decision import authenticated
-from .message import Message
+from .decision import authenticated, unambiguous_sender
+from .message import Message, parse_mailboxes
 from .phishing import Verdict
 from .store import SPAM_CATEGORY, Store
 
@@ -110,9 +112,41 @@ def mark_not_suspicious(gmail, store: Store, cfg: Config, message_id: str) -> st
         return "warning dismissed"
 
 
+def _strict_reply_to(msg: Message, domains: Set[str]) -> bool:
+    """Require the strict parser to agree with the recovered mailbox count and domains."""
+    if not domains:
+        return False
+    headers = msg.header_all("reply-to")
+    addresses = []
+    try:
+        for value in headers:
+            parsed = policy.default.header_factory("Reply-To", value)
+            if parsed.defects:
+                # The header parser rejects a DNS root dot. Retry only without that dot.
+                normalized = re.sub(r"(@[a-zA-Z0-9.-]+)\.(?=[ \t]*(?:[,>]|$))", r"\1", value)
+                if normalized == value:
+                    return False
+                parsed = policy.default.header_factory("Reply-To", normalized)
+            if parsed.defects or not parsed.addresses or any(g.display_name is not None for g in parsed.groups):
+                return False
+            addresses.extend(parsed.addresses)
+        strict_domains = {a.domain.lower().rstrip(".") for a in addresses}
+    except Exception:
+        return False
+    return len(addresses) == len(parse_mailboxes(headers)) and strict_domains == domains
+
+
 def dismissed_sender_matches(cfg: Config, store: Store, msg: Message, verdict: Verdict) -> bool:
-    """An exemption covers only one weak signal on authenticated mail."""
-    return (cfg.phishing.learn_dismissed_senders and verdict.suspicious and not verdict.strong
-            and len(verdict.reasons) == 1 and authenticated(verdict)
-            and len(msg.header_all("from")) == len(msg.from_mailboxes) == 1
-            and store.is_dismissed_sender(msg.from_addr) and _can_learn(cfg, msg.from_addr))
+    """Exempt authenticated mail only when its weak reasons exactly match a dismissal for this sender."""
+    if not (cfg.phishing.learn_dismissed_senders and verdict.suspicious and not verdict.strong
+            and verdict.reasons and authenticated(verdict)
+            and unambiguous_sender(msg)
+            and store.is_dismissed_sender(msg.from_addr) and _can_learn(cfg, msg.from_addr)):
+        return False
+    reasons = set(verdict.reasons)
+    domains = set(msg.reply_to_domains)
+    if phishing.REPLY_TO_MISMATCH in reasons:
+        return (_strict_reply_to(msg, domains)
+                and reasons in store.dismissed_reasons(msg.from_addr, reply_to_domains=domains))
+    return (not domains and not any(v.strip() for v in msg.header_all("reply-to"))
+            and reasons in store.dismissed_reasons(msg.from_addr))

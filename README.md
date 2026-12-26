@@ -46,7 +46,7 @@ The viewer follows your system theme until you click Dark mode. It saves your ch
 
 Choose "Not suspicious" to dismiss an inbox warning locally. The next digest lists the message without the warning. Gmail labels and label corrections stay unchanged. Both this action and the Spam button check that the message is still in the inbox before proceeding.
 
-Set `phishing.learn_dismissed_senders` to `true` to remember eligible senders with a trusted DMARC pass. This is off by default. A later warning is suppressed only for the same authenticated address with exactly one weak signal. Webmail, shared sending platforms, protected domains and their lookalikes are excluded. Use `quiet-inbox dismissed-senders` to list exemptions or `quiet-inbox dismissed-senders --forget ADDRESS` to revoke one. Remembering a sender as spam also revokes its exemption. Previous messages stay dismissed.
+Set `phishing.learn_dismissed_senders` to `true` to remember eligible senders with a trusted DMARC pass. This is off by default. A later warning is suppressed only for the same authenticated address when it has no strong signal and exactly the same weak reasons as a warning you dismissed from that address. If the warning flagged a different `Reply-To` domain, the full set of `Reply-To` domains must also match. Otherwise, the new message must have no `Reply-To` domains. Webmail, shared sending platforms, protected domains and their lookalikes are excluded. Use `quiet-inbox dismissed-senders` to list exemptions or `quiet-inbox dismissed-senders --forget ADDRESS` to revoke one. Remembering a sender as spam also revokes its exemption. Previous messages stay dismissed.
 
 #### Local rules chat
 

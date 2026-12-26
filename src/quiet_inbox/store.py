@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .files import ensure_private_dir
 
@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS messages (
     auth_ok INTEGER NOT NULL DEFAULT 0,
     safe_auth INTEGER NOT NULL DEFAULT 0,
     payment_alert INTEGER NOT NULL DEFAULT 0,
-    chat_rule_id INTEGER
+    chat_rule_id INTEGER,
+    reply_to_domains TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 CREATE TABLE IF NOT EXISTS corrections (
@@ -62,7 +63,9 @@ CREATE TABLE IF NOT EXISTS pending_warnings (
 );
 CREATE TABLE IF NOT EXISTS dismissals (
     message_id TEXT PRIMARY KEY,
-    remembered_sender TEXT NOT NULL DEFAULT ''
+    remembered_sender TEXT NOT NULL DEFAULT '',
+    phishing_reasons TEXT NOT NULL DEFAULT '[]',
+    reply_to_domains TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_dismissals_sender ON dismissals(remembered_sender);
 CREATE TABLE IF NOT EXISTS chat_rules (
@@ -109,8 +112,20 @@ MESSAGE_COLUMNS = (
     "id", "thread_id", "received_at", "from_addr", "from_name", "subject", "snippet", "category",
     "label", "source", "confidence", "archived", "suspicious", "phishing_reasons", "body_text",
     "body_html", "unsubscribe_url", "created_at", "auth_ok", "safe_auth", "payment_alert",
-    "always_highlighted", "chat_rule_id",
+    "always_highlighted", "chat_rule_id", "reply_to_domains",
 )
+
+
+def _string_list(raw: Optional[str]) -> Optional[List[str]]:
+    if raw is None:
+        return None
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if isinstance(values, list) and all(isinstance(v, str) and v.strip() for v in values):
+        return values
+    return None
 
 
 class Store:
@@ -139,6 +154,9 @@ class Store:
         if "claimed_at" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(pending_warnings)")}:
             self.conn.execute("ALTER TABLE pending_warnings ADD COLUMN claimed_at REAL NOT NULL DEFAULT 0")
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)")}
+        # NULL means unknown. Only triage can establish a known empty list.
+        if "reply_to_domains" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN reply_to_domains TEXT")
         if "always_highlighted" not in cols:
             self.conn.execute("ALTER TABLE messages ADD COLUMN always_highlighted INTEGER NOT NULL DEFAULT 0")
         if "chat_rule_id" not in cols:
@@ -154,6 +172,14 @@ class Store:
         # Resolve conflicting sender preferences from older databases.
         self.conn.execute("UPDATE dismissals SET remembered_sender = '' "
                           "WHERE remembered_sender IN (SELECT from_addr FROM spam_senders)")
+
+        dismissal_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(dismissals)")}
+        if "reply_to_domains" not in dismissal_cols:
+            self.conn.execute("ALTER TABLE dismissals ADD COLUMN reply_to_domains TEXT")
+        if "phishing_reasons" not in dismissal_cols:
+            self.conn.execute("ALTER TABLE dismissals ADD COLUMN phishing_reasons TEXT NOT NULL DEFAULT '[]'")
+            self.conn.execute("UPDATE dismissals SET phishing_reasons = COALESCE("
+                              "(SELECT phishing_reasons FROM messages WHERE id = dismissals.message_id), '[]')")
 
     def _exec(self, sql: str, params=(), *, commit: bool = False, many: bool = False):
         with self._lock:
@@ -183,8 +209,9 @@ class Store:
         data = {k: record[k] for k in MESSAGE_COLUMNS if k in record}
         if "id" not in data:
             raise ValueError("record needs an id")
-        if isinstance(data.get("phishing_reasons"), list):
-            data["phishing_reasons"] = json.dumps(data["phishing_reasons"])
+        for key in ("phishing_reasons", "reply_to_domains"):
+            if isinstance(data.get(key), list):
+                data[key] = json.dumps(data[key])
         data.setdefault("created_at", self._clock())
         cols = list(data)
         sql = "INSERT OR REPLACE INTO messages (%s) VALUES (%s)" % (", ".join(cols), ", ".join("?" for _ in cols))
@@ -246,7 +273,7 @@ class Store:
         with self._lock, self.conn:
             cur = self.conn.execute(
                 "UPDATE messages SET category = ?, label = '', source = 'user', archived = 1, "
-                "body_text = '', body_html = '', snippet = '' "
+                "body_text = '', body_html = '', snippet = '', reply_to_domains = NULL "
                 "WHERE id = ? AND from_addr = ? AND (NOT ? OR auth_ok) "
                 "AND category = 'suspicious' AND suspicious AND archived = 0 "
                 "AND NOT EXISTS (SELECT 1 FROM dismissals WHERE message_id = messages.id)",
@@ -258,12 +285,12 @@ class Store:
             return True
 
     def dismiss(self, message_id: str, sender: str, remember: bool) -> bool:
-        # Recheck the row and take the address from it in the same statement.
+        # Recheck the row and snapshot the address, reasons and Reply-To domains in the same statement.
         with self._lock, self.conn:
             cur = self.conn.execute(
-                "INSERT OR IGNORE INTO dismissals (message_id, remembered_sender) "
+                "INSERT OR IGNORE INTO dismissals (message_id, remembered_sender, phishing_reasons, reply_to_domains) "
                 "SELECT id, CASE WHEN ? AND auth_ok AND lower(from_addr) NOT IN "
-                "(SELECT from_addr FROM spam_senders) THEN lower(from_addr) ELSE '' END "
+                "(SELECT from_addr FROM spam_senders) THEN lower(from_addr) ELSE '' END, phishing_reasons, reply_to_domains "
                 "FROM messages WHERE id = ? AND from_addr = ? AND suspicious "
                 "AND category = 'suspicious' AND archived = 0",
                 (remember, message_id, sender))
@@ -272,6 +299,24 @@ class Store:
     def is_dismissed_sender(self, sender: str) -> bool:
         address = sender.lower().strip()
         return bool(address and self._exec("SELECT 1 FROM dismissals WHERE remembered_sender = ?", (address,)))
+
+    def dismissed_reasons(self, sender: str, *, reply_to_domains: Optional[Set[str]] = None) -> List[Set[str]]:
+        """Return remembered reason sets, optionally requiring an exact Reply-To domain match."""
+        address = sender.lower().strip()
+        if not address:
+            return []
+        rows = self._exec("SELECT phishing_reasons, reply_to_domains FROM dismissals "
+                          "WHERE remembered_sender = ?", (address,), many=True)
+        result = []
+        for row in rows:
+            if reply_to_domains is not None:
+                domains = _string_list(row["reply_to_domains"])
+                if domains is None or set(domains) != reply_to_domains:
+                    continue
+            reasons = _string_list(row["phishing_reasons"])
+            if reasons:
+                result.append(set(reasons))
+        return result
 
     def dismissed_senders(self) -> List[str]:
         rows = self._exec("SELECT DISTINCT remembered_sender FROM dismissals "
@@ -283,7 +328,7 @@ class Store:
             return self._clear_exemption(sender.lower().strip())
 
     def _clear_exemption(self, address: str) -> bool:
-        cur = self.conn.execute("UPDATE dismissals SET remembered_sender = '' "
+        cur = self.conn.execute("UPDATE dismissals SET remembered_sender = '', reply_to_domains = NULL "
                                 "WHERE remembered_sender = ? AND remembered_sender != ''", (address,))
         return cur.rowcount > 0
 
@@ -294,6 +339,7 @@ class Store:
             data["phishing_reasons"] = json.loads(data.get("phishing_reasons") or "[]")
         except ValueError:
             data["phishing_reasons"] = []
+        data["reply_to_domains"] = _string_list(data.get("reply_to_domains"))
         return data
 
     # corrections
