@@ -73,7 +73,7 @@ body:
     attributes:
       label: quiet-inbox version or commit
       description: Run "quiet-inbox --version", or copy the commit hash if you installed from a checkout.
-      placeholder: "e.g. quiet-inbox 0.1.0"
+      placeholder: "e.g. quiet-inbox 0.2.0"
     validations:
       required: true
 

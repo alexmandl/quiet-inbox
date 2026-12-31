@@ -81,6 +81,7 @@ With `spam.enabled: true`, the viewer shows a "Yes, it's spam" button on message
 
 #### Security and privacy by design
 
+* Prompt injection guard: when quiet-inbox detects instructions aimed at the classifier, it keeps the message in the inbox and does not archive it or mark it as read. Detection is heuristic: it can miss attacks, and security newsletters that quote prompt injection examples may stay in the inbox.
 * Zero email content is sent to external AI APIs. The model endpoint must be localhost.
 * Gmail API endpoint allowlist: only profile, labels, list, read, label changes and an optional send. No delete or trash path exists. Mail moves to Spam only through one narrow call that stays blocked until you set `spam.enabled`, and with the defaults nothing moves to Spam: it happens only through the opt in "Yes, it's spam" button and, if you also set `spam.learn_senders`, for later mail from senders you confirmed. HTTP proxies are ignored and redirects are refused, so the access token cannot be forwarded elsewhere.
 * SPF, DKIM and DMARC checks. Suspicious mail stays in the inbox with a warning, and only the first `Authentication-Results` header from a trusted server counts.

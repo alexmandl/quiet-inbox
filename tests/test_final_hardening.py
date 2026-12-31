@@ -120,7 +120,7 @@ class CountingLLM:
         self.calls += 1
         if self.fail:
             raise ConnectionRefusedError("down")
-        return '{"category": "personal", "confidence": 0.9}'
+        return '{"category": "personal", "confidence": 0.9, "reason": "test"}'
 
 
 def _run(tmp_path, transport, llm=None, cfg=None):
@@ -221,10 +221,10 @@ def test_exotic_charsets_stay_encoded_in_headers():
 @pytest.mark.parametrize("raw", [
     '{"category": "personal", "confidence": 0.9, "archive": true}',
     '{"category": "personal", "confidence": 0.9, "reason": 5}',
-    '{"category": ["personal"], "confidence": 0.9}',
-    '{"confidence": 0.9}',
+    '{"category": ["personal"], "confidence": 0.9, "reason": "test"}',
+    '{"confidence": 0.9, "reason": "test"}',
     '[{"category": "personal"}]',
-    '{"category": "personal", "confidence": 0.9} {"category": "promotion"}',
+    '{"category": "personal", "confidence": 0.9, "reason": "test"} {"category": "promotion"}',
 ])
 def test_model_output_must_match_the_schema(raw):
     c = parse_llm_output(raw, DEFAULT_CATEGORIES)

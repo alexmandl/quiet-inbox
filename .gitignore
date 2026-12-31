@@ -25,6 +25,7 @@ logs/
 *.sqlite*
 *.log
 *.html.tmp
+results-qwen.*
 
 # local models, embeddings and training data
 *.ckpt
