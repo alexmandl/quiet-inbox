@@ -8,6 +8,7 @@ from typing import List, Optional, Sequence
 from .classifier import Classification
 from .codes import is_verification_code
 from .config import DEFAULT_CATEGORIES, TriageSection
+from .injection import has_classifier_instruction
 from .message import Message
 from .phishing import Verdict
 from .rules import RuleMatch
@@ -78,6 +79,13 @@ def protect_code(msg: Message, triage: TriageSection, verdict: Optional[Verdict]
             and is_verification_code(msg.subject))
 
 
+def _guard_injection(msg: Message, d: Decision) -> Decision:
+    if has_classifier_instruction(msg):
+        d.archive = d.mark_read = False
+        d.notes.append("possible prompt injection: kept in inbox")
+    return d
+
+
 def decide(
     msg: Message,
     triage: TriageSection,
@@ -93,8 +101,9 @@ def decide(
     highlighted = highlight_sender(msg, triage, verdict)
     if protect_code(msg, triage, verdict):
         category = "important" if "important" in categories else "review"
-        return Decision(category, "%s/%s" % (label_prefix, category), "verification-code", 1.0,
-                        always_highlighted=highlighted)
+        d = Decision(category, "%s/%s" % (label_prefix, category), "verification-code", 1.0,
+                     always_highlighted=highlighted)
+        return _guard_injection(msg, d)
     if rule is not None:
         # auto_archive gates archiving (also for rules); mark_read on a rule is still checked by the shared guards below
         d = Decision(rule.action.category, rule.action.label or "", "rule:" + rule.rule_name, 1.0,
@@ -147,4 +156,4 @@ def decide(
             d.notes.append("sender is on the never archive list or is missing or ambiguous")
     if not d.label:
         d.label = "%s/%s" % (label_prefix, d.category)
-    return d
+    return _guard_injection(msg, d)

@@ -132,9 +132,9 @@ def parse_llm_output(text: str, categories: Sequence[str]) -> Classification:
         data = json.loads((text or "").strip(), object_pairs_hook=_unique_object)
     except (TypeError, ValueError, OverflowError, RecursionError):
         return Classification("review", 0.0, "unparseable model output", "fallback")
-    if not isinstance(data, dict) or "category" not in data or not set(data) <= _ALLOWED_KEYS:
+    if not isinstance(data, dict) or data.keys() != _ALLOWED_KEYS:
         return Classification("review", 0.0, "model output does not match the schema", "fallback")
-    raw_cat, raw_conf, reason = data.get("category"), data.get("confidence", 0.0), data.get("reason", "")
+    raw_cat, raw_conf, reason = data["category"], data["confidence"], data["reason"]
     if not isinstance(raw_cat, str) or not isinstance(reason, str):
         return Classification("review", 0.0, "model output does not match the schema", "fallback")
     if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not 0 <= raw_conf <= 1:
@@ -142,7 +142,8 @@ def parse_llm_output(text: str, categories: Sequence[str]) -> Classification:
     category = raw_cat.strip().lower()
     if category not in {str(c).strip().lower() for c in categories}:
         return Classification("review", 0.0, "model returned an unknown category", "fallback")
-    return Classification(category, float(raw_conf), one_line(reason, 200), "llm")
+    # Validate the free text but never propagate content copied from mail.
+    return Classification(category, float(raw_conf), "category:" + category, "llm")
 
 
 # (url, json body) -> response bytes

@@ -138,7 +138,7 @@ def test_empty_from_is_never_archived():
 def test_uppercase_custom_category_is_accepted():
     cfg = config_from_dict({"llm": {"categories": ["review", "Receipts"]}})
     assert "receipts" in cfg.llm.categories
-    assert parse_llm_output('{"category": "Receipts", "confidence": 0.9}', cfg.llm.categories).category == "receipts"
+    assert parse_llm_output('{"category": "Receipts", "confidence": 0.9, "reason": "test"}', cfg.llm.categories).category == "receipts"
 
 
 # pipeline: offline model, deleted messages, retention
@@ -173,7 +173,7 @@ class OfflineLLM:
 
 class OnlineLLM:
     def chat(self, system, user):
-        return '{"category": "personal", "confidence": 0.9}'
+        return '{"category": "personal", "confidence": 0.9, "reason": "test"}'
 
 
 def test_offline_model_leaves_message_for_a_later_run(tmp_path):
